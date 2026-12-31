@@ -13,92 +13,143 @@ from scipy.stats import poisson
 
 st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
-# Clean modern dark-slate background & glass-card styling
+# Soft Light Theme + Hover Effects + Football Cursor + Kick-to-Net Reload Overlay
 st.markdown(
     """
     <style>
       .stApp {
-        background: radial-gradient(circle at 12% 8%, #16243b 0%, #0d1526 45%, #090e1a 100%);
-        color: #e6ecf5;
+        background: linear-gradient(135deg, #f8fafc 0%, #eef2f7 50%, #e6edf5 100%);
+        color: #0f172a;
+        cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><text y='19' font-size='18'>⚽</text></svg>") 10 10, auto;
       }
+
+      button, a, select, input[type="checkbox"], input[type="radio"],
+      [data-baseweb="select"], [data-testid="stNumberInput"] button,
+      [role="button"], label {
+        cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><text y='19' font-size='18'>⚽</text></svg>") 10 10, pointer !important;
+      }
+
       [data-testid="stHeader"] {
-        background: rgba(9, 14, 26, 0.72);
-        backdrop-filter: blur(10px);
+        background: rgba(248, 250, 252, 0.88);
+        backdrop-filter: blur(8px);
       }
+
       h1, h2, h3, label, .stMarkdown, .stCaption, [data-testid="stMetricLabel"] {
-        color: #e6ecf5 !important;
+        color: #0f172a !important;
       }
-      div[data-testid="stMetric"] {
-        background: rgba(255, 255, 255, 0.04);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 12px;
-        padding: 12px 16px;
+
+      code {
+        background: #e2e8f0 !important;
+        color: #0f172a !important;
+        border-radius: 5px;
+        padding: 2px 6px;
       }
+
+      .stButton > button {
+        background: #ffffff !important;
+        color: #0f172a !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+        transition: all 0.2s ease !important;
+      }
+      .stButton > button:hover {
+        background: #0f172a !important;
+        color: #ffffff !important;
+        border-color: #0f172a !important;
+        transform: translateY(-2px);
+        box-shadow: 0 8px 18px rgba(15, 23, 42, 0.16);
+      }
+      .stButton > button:active {
+        transform: translateY(0px);
+      }
+
+      [data-baseweb="input"], [data-baseweb="select"] > div {
+        transition: all 0.2s ease !important;
+        border-radius: 8px !important;
+      }
+      [data-baseweb="input"]:hover, [data-baseweb="select"] > div:hover {
+        border-color: #38bdf8 !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15) !important;
+      }
+      div[data-testid="stCheckbox"] label:hover,
+      div[data-testid="stRadio"] label:hover {
+        background: rgba(14, 165, 233, 0.08);
+        border-radius: 8px;
+        padding-left: 4px;
+        padding-right: 6px;
+        transition: background 0.15s ease;
+      }
+
       .qfe-table-wrap {
         overflow: auto;
-        border: 1px solid rgba(148, 163, 184, 0.22);
+        border: 1px solid #cbd5e1;
         border-radius: 12px;
-        background: rgba(15, 23, 42, 0.78);
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+        background: #ffffff;
+        box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
       }
       table.qfe-table {
         width: 100%;
         border-collapse: collapse;
         font-size: 0.875rem;
-        color: #e2e8f0;
+        color: #1e293b;
       }
       table.qfe-table thead tr {
         position: sticky;
         top: 0;
-        background: #131f37;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+        background: #f1f5f9;
+        border-bottom: 1px solid #cbd5e1;
         text-align: left;
         z-index: 2;
       }
       table.qfe-table th {
-        padding: 0.6rem 0.75rem;
+        padding: 0.65rem 0.75rem;
         font-weight: 600;
-        color: #93c5fd;
+        color: #0f172a;
         white-space: nowrap;
-        letter-spacing: 0.02em;
       }
       table.qfe-table td {
         padding: 0.55rem 0.75rem;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+        border-bottom: 1px solid #e2e8f0;
         white-space: nowrap;
       }
-      table.qfe-table tbody tr:hover {
-        background: rgba(56, 189, 248, 0.07);
+      table.qfe-table tbody tr {
+        transition: background 0.15s ease;
       }
+      table.qfe-table tbody tr:hover {
+        background: #e0f2fe;
+      }
+
       .badge-pass {
         display: inline-block;
-        padding: 2px 8px;
+        padding: 2px 9px;
         border-radius: 999px;
         font-size: 0.75rem;
         font-weight: 600;
-        background: rgba(34, 197, 94, 0.16);
-        color: #86efac;
-        border: 1px solid rgba(34, 197, 94, 0.35);
+        background: #dcfce7;
+        color: #166534;
+        border: 1px solid #86efac;
       }
       .badge-watch {
         display: inline-block;
-        padding: 2px 8px;
+        padding: 2px 9px;
         border-radius: 999px;
         font-size: 0.75rem;
         font-weight: 600;
-        background: rgba(245, 158, 11, 0.16);
-        color: #fcd34d;
-        border: 1px solid rgba(245, 158, 11, 0.35);
+        background: #fef3c7;
+        color: #92400e;
+        border: 1px solid #fcd34d;
       }
       .badge-nobet {
         display: inline-block;
-        padding: 2px 8px;
+        padding: 2px 9px;
         border-radius: 999px;
         font-size: 0.75rem;
         font-weight: 600;
-        background: rgba(244, 63, 94, 0.14);
-        color: #fda4af;
-        border: 1px solid rgba(244, 63, 94, 0.32);
+        background: #ffe4e6;
+        color: #9f1239;
+        border: 1px solid #fda4af;
       }
       .league-pill {
         display: inline-block;
@@ -106,11 +157,105 @@ st.markdown(
         border-radius: 6px;
         font-size: 0.75rem;
         font-weight: 700;
-        background: rgba(96, 165, 250, 0.14);
-        color: #bfdbfe;
-        border: 1px solid rgba(96, 165, 250, 0.28);
+        background: #e0f2fe;
+        color: #0369a1;
+        border: 1px solid #bae6fd;
+      }
+
+      #qfe-intro-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        background: linear-gradient(135deg, #f8fafc 0%, #e6edf5 100%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        pointer-events: none;
+        animation: qfeFadeOut 0.5s ease 1.9s forwards;
+      }
+      @keyframes qfeFadeOut {
+        to { opacity: 0; visibility: hidden; }
+      }
+      .kick-leg {
+        transform-origin: 65px 108px;
+        animation: legSwing 0.55s cubic-bezier(0.25, 0.8, 0.25, 1) 0.25s forwards;
+      }
+      @keyframes legSwing {
+        0%   { transform: rotate(0deg); }
+        40%  { transform: rotate(-28deg); }
+        100% { transform: rotate(36deg); }
+      }
+      .ball-flight {
+        animation: ballToNet 0.95s cubic-bezier(0.2, 0.75, 0.3, 1) 0.55s forwards;
+      }
+      @keyframes ballToNet {
+        0%   { transform: translate(0px, 0px) scale(1); }
+        55%  { transform: translate(115px, -52px) scale(0.95); }
+        100% { transform: translate(195px, -28px) scale(0.82); }
+      }
+      .net-shake {
+        transform-origin: 280px 90px;
+        animation: shakeNet 0.35s ease 1.42s 1;
+      }
+      @keyframes shakeNet {
+        0%   { transform: translateX(0); }
+        30%  { transform: translateX(6px); }
+        65%  { transform: translateX(-3px); }
+        100% { transform: translateX(0); }
+      }
+      .qfe-credit {
+        margin-top: 12px;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 0.95rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #0f172a;
+      }
+      .qfe-credit span {
+        color: #0284c7;
+      }
+      .qfe-footer {
+        margin-top: 2rem;
+        padding: 14px 0 6px 0;
+        text-align: center;
+        font-size: 0.85rem;
+        color: #475569;
+        border-top: 1px solid #cbd5e1;
+      }
+      .qfe-footer strong {
+        color: #0284c7;
       }
     </style>
+
+    <div id="qfe-intro-overlay">
+      <svg width="320" height="170" viewBox="0 0 320 170" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <line x1="20" y1="142" x2="300" y2="142" stroke="#16a34a" stroke-width="4" stroke-linecap="round"/>
+        <g class="net-shake">
+          <path d="M250 142 L250 58 L295 58 L302 142" stroke="#0f172a" stroke-width="3.5" fill="rgba(226,232,240,0.45)"/>
+          <line x1="262" y1="58" x2="262" y2="142" stroke="#94a3b8" stroke-width="1"/>
+          <line x1="274" y1="58" x2="274" y2="142" stroke="#94a3b8" stroke-width="1"/>
+          <line x1="286" y1="58" x2="286" y2="142" stroke="#94a3b8" stroke-width="1"/>
+          <line x1="250" y1="78" x2="296" y2="78" stroke="#94a3b8" stroke-width="1"/>
+          <line x1="250" y1="98" x2="298" y2="98" stroke="#94a3b8" stroke-width="1"/>
+          <line x1="250" y1="118" x2="300" y2="118" stroke="#94a3b8" stroke-width="1"/>
+        </g>
+        <circle cx="65" cy="64" r="10" fill="#0f172a"/>
+        <line x1="65" y1="74" x2="65" y2="108" stroke="#0f172a" stroke-width="5" stroke-linecap="round"/>
+        <line x1="65" y1="84" x2="48" y2="96" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>
+        <line x1="65" y1="84" x2="82" y2="92" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>
+        <line x1="65" y1="108" x2="54" y2="140" stroke="#0f172a" stroke-width="4.5" stroke-linecap="round"/>
+        <g class="kick-leg">
+          <line x1="65" y1="108" x2="78" y2="136" stroke="#0284c7" stroke-width="4.5" stroke-linecap="round"/>
+        </g>
+        <g class="ball-flight">
+          <circle cx="88" cy="133" r="8" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>
+          <circle cx="88" cy="133" r="2.5" fill="#0f172a"/>
+        </g>
+      </svg>
+      <div class="qfe-credit">Quant Football Engine &middot; Made by <span>Sameer</span></div>
+    </div>
     """,
     unsafe_allow_html=True,
 )
@@ -124,12 +269,12 @@ FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_
 APININJAS_KEY = st.secrets.get("APININJAS_KEY", os.getenv("APININJAS_KEY", ""))
 
 FD_COMP_MAP = {
-    "PL": "E0",    # Premier League
-    "PD": "SP1",   # La Liga
-    "SA": "I1",    # Serie A
-    "SB": "I2",    # Serie B
-    "PPL": "P1",   # Primeira Liga
-    "ELC": "E1",   # Championship
+    "PL": "E0",
+    "PD": "SP1",
+    "SA": "I1",
+    "SB": "I2",
+    "PPL": "P1",
+    "ELC": "E1",
 }
 
 APININJAS_LEAGUE_NAMES = {
@@ -173,7 +318,7 @@ TIER3_DIVS = {
 
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
-MAX_BLOWOUT_LEGS_PER_DOUBLE = 1  # Combined P1 + SC0 cap
+MAX_BLOWOUT_LEGS_PER_DOUBLE = 1
 
 ROLLING_WINDOW = 10
 MIN_TEAM_SAMPLE = 3
@@ -191,7 +336,6 @@ MIN_JOINT_DOUBLE_PCT = 7.0
 RHO = -0.11
 MIN_PAIRED_GAMES = 2
 
-# Soft watchlist thresholds (catches balanced draws / low-variance games)
 WATCHLIST_MAX_COMBINED_XG = 2.20
 WATCHLIST_MIN_DENSITY = 25.0
 
@@ -293,7 +437,7 @@ def format_kickoff_split_html(date_str: str, kickoff_str: str) -> str:
         "<div style='display:flex;justify-content:space-between;gap:12px;"
         "min-width:100px;font-variant-numeric:tabular-nums;'>"
         f"<span>{html.escape(date_part)}</span>"
-        f"<span style='color:#94a3b8;'>{html.escape(ko_part)}</span>"
+        f"<span style='color:#64748b;'>{html.escape(ko_part)}</span>"
         "</div>"
     )
 
@@ -1008,8 +1152,6 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
     view["Away xG Share"] = (view["away_xg_share"] * 100).round(1).astype(str) + "%"
     view["Sample (H/A)"] = view.apply(lambda r: f"{int(r['h_n'])}/{int(r['a_n'])}", axis=1)
 
-    # Exact requested column order:
-    # 1. Match, 2. Kick-off, 3. Primary / Secondary, 4. League, 5. Top-2 %, then by importance
     cols = [
         "Match",
         "Kick-off",
@@ -1048,11 +1190,11 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
                     cls = "badge-nobet"
                 cells.append(f"<td><span class='{cls}'>{html.escape(s_val)}</span></td>")
             elif col == "Match":
-                cells.append(f"<td style='font-weight:600;color:#f8fafc;'>{html.escape(str(val))}</td>")
+                cells.append(f"<td style='font-weight:600;color:#0f172a;'>{html.escape(str(val))}</td>")
             elif col == "Primary / Secondary":
-                cells.append(f"<td style='font-weight:600;color:#e0f2fe;'>{html.escape(str(val))}</td>")
+                cells.append(f"<td style='font-weight:600;color:#0369a1;'>{html.escape(str(val))}</td>")
             elif col in {"Top-2 %", "Combined xG", "xG Diff", "Away xG Share", "Sample (H/A)"}:
-                extra = "font-weight:700;color:#7dd3fc;" if col == "Top-2 %" else ""
+                extra = "font-weight:700;color:#0284c7;" if col == "Top-2 %" else ""
                 cells.append(
                     f"<td style='text-align:right;font-variant-numeric:tabular-nums;{extra}'>"
                     f"{html.escape(str(val))}</td>"
@@ -1137,7 +1279,6 @@ fixtures_df, meta = fetch_fixtures_payload(
     APININJAS_KEY,
 )
 
-# Calendar / Slate Risk Warnings
 calendar_warnings = []
 weekday_name = picked_date.strftime("%A")
 if weekday_name in {"Monday", "Friday"}:
@@ -1323,4 +1464,8 @@ st.markdown(
     - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
+)
+st.markdown(
+    "<div class='qfe-footer'>Quant Football Engine &middot; Made by <strong>Sameer</strong></div>",
+    unsafe_allow_html=True,
 )
