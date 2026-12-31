@@ -160,7 +160,7 @@ target_date = st.date_input("Match date", value=datetime.today()).strftime("%Y-%
 
 hist_df = load_all_history(active_divs)
 fixtures_df = load_fixtures_api(target_date, active_divs)
-
+st.caption(f"Debug: token_set={bool(FOOTBALL_DATA_TOKEN)} date={target_date} divs={list(active_divs.keys())} rows={len(fixtures_df)}")
 if fixtures_df.empty:
     st.warning("No fixtures returned for this date and league selection.")
 else:
