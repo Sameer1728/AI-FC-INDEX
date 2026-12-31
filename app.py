@@ -469,7 +469,12 @@ def format_score_with_result(p_score: str, s_score: str, status: str, actual_sco
         live_txt = actual_score if actual_score else "LIVE"
         return f"🔴 {live_txt}  ({base})"
     if norm_status == "FINISHED" and actual_score:
-        return f"{base}  (FT: {actual_score})"
+        clean_ft = str(actual_score).strip()
+        if clean_ft == str(p_score).strip():
+            return f"{base}  (FT: {clean_ft}) ✅"
+        if clean_ft == str(s_score).strip():
+            return f"{base}  (FT: {clean_ft}) ✔\ufe0e"
+        return f"{base}  (FT: {clean_ft})"
     return base
 
 
@@ -1462,7 +1467,7 @@ st.markdown(
     - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
     - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
     - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
-    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
+    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary` (`✅` = Primary hit, `✔︎` = Secondary hit); live games display `🔴 X-Y` (or `HT`).
     """
 )
 st.markdown(
