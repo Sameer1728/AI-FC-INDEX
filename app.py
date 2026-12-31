@@ -412,6 +412,89 @@ def evaluate_filters(preds_df: pd.DataFrame, tempo_block_enabled: bool = True) -
     return passed_df, rejected_df
 
 
+def build_closest_table(
+    rejected_df: pd.DataFrame,
+    top_n: int = 5,
+    exclude_tempo_blocked: bool = True,
+) -> pd.DataFrame:
+    if rejected_df.empty:
+        return pd.DataFrame()
+
+    df = rejected_df.copy()
+    if exclude_tempo_blocked and "league_tempo_id" in df.columns:
+        df = df[~df["league_tempo_id"].isin(BLOCKED_TEMPO_DIVS)].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    scores = []
+    counts = []
+    nearest = []
+
+    for _, row in df.iterrows():
+        misses = []
+
+        if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
+            d = (row["away_xg_share"] - MAX_AWAY_XG_SHARE) / 0.10
+            misses.append((d, f"away_xg_share +{row['away_xg_share'] - MAX_AWAY_XG_SHARE:.3f}"))
+
+        if pd.notna(row.get("shot_conversion")) and max(row.get("h_shots3", 0), row.get("a_shots3", 0)) >= MIN_SHOTS_FOR_CONV:
+            if row["shot_conversion"] > MAX_CONVERSION:
+                d = (row["shot_conversion"] - MAX_CONVERSION) / 0.10
+                misses.append((d, f"conv +{row['shot_conversion'] - MAX_CONVERSION:.3f}"))
+
+        if row["xg_diff"] < MIN_DOMINANCE_DIFF:
+            d = (MIN_DOMINANCE_DIFF - row["xg_diff"]) / 0.50
+            misses.append((d, f"xg_diff -{MIN_DOMINANCE_DIFF - row['xg_diff']:.2f}"))
+
+        if row["combined_xg"] > MAX_LOW_VAR_XG:
+            d = (row["combined_xg"] - MAX_LOW_VAR_XG) / 0.50
+            misses.append((d, f"comb_xg +{row['combined_xg'] - MAX_LOW_VAR_XG:.2f}"))
+
+        if row["home_xga"] > MAX_HOME_XGA:
+            d = (row["home_xga"] - MAX_HOME_XGA) / 0.50
+            misses.append((d, f"home_xga +{row['home_xga'] - MAX_HOME_XGA:.3f}"))
+
+        if row["density"] < MIN_TOP2_DENSITY:
+            d = (MIN_TOP2_DENSITY - row["density"]) / 10.0
+            misses.append((d, f"density -{MIN_TOP2_DENSITY - row['density']:.2f}%"))
+
+        if row["league_tempo_id"] in BLOCKED_TEMPO_DIVS:
+            misses.append((5.0, "tempo_blocked"))
+
+        counts.append(len(misses))
+        scores.append(round(sum(m[0] for m in misses), 3))
+        misses.sort(key=lambda x: x[0])
+        nearest.append(misses[0][1] if misses else "PASS")
+
+    df["fail_count"] = counts
+    df["miss_score"] = scores
+    df["nearest_miss"] = nearest
+
+    cols = [
+        "Date",
+        "league_tempo_id",
+        "HomeTeam",
+        "AwayTeam",
+        "h_n",
+        "a_n",
+        "fail_count",
+        "miss_score",
+        "nearest_miss",
+        "xg_diff",
+        "away_xg_share",
+        "combined_xg",
+        "home_xga",
+        "density",
+        "fail_reasons",
+    ]
+    ordered = [c for c in cols if c in df.columns]
+    return (
+        df.sort_values(["fail_count", "miss_score"], ascending=[True, True])[ordered]
+        .head(top_n)
+        .reset_index(drop=True)
+    )
+
+
 st.title("Quant Football Engine")
 
 col1, col2, col3, col4, col5 = st.columns([2, 2, 2, 1.5, 1])
@@ -491,8 +574,22 @@ else:
         else:
             st.warning(f"0 of {total_projected} projected games passed active gates. Staking locked at £0.00.")
 
-        if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_toggle"):
-            st.dataframe(rejected_df, use_container_width=True)
+        if not rejected_df.empty:
+            st.subheader("Closest Near-Misses")
+            c_col1, c_col2 = st.columns([2, 1])
+            with c_col1:
+                hide_tempo = st.checkbox("Exclude tempo-blocked leagues (E0) from Closest table", value=True)
+            with c_col2:
+                top_n = st.slider("Rows to show", min_value=3, max_value=15, value=5)
+
+            closest_df = build_closest_table(rejected_df, top_n=top_n, exclude_tempo_blocked=hide_tempo)
+            if closest_df.empty:
+                st.caption("No non-blocked rejected games in this window.")
+            else:
+                st.dataframe(closest_df, use_container_width=True)
+
+            if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
+                st.dataframe(rejected_df, use_container_width=True)
 
 st.markdown("---")
 st.markdown(
