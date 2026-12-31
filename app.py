@@ -460,7 +460,16 @@ def build_closest_table(
     df["miss_score"] = scores
     df["nearest_miss"] = nearest
 
-    cols = ["Date", "league_tempo_id", "HomeTeam", "AwayTeam", "nearest_miss", "fail_reasons"]
+    cols = [
+        "Date",
+        "league_tempo_id",
+        "HomeTeam",
+        "AwayTeam",
+        "p_score",
+        "s_score",
+        "nearest_miss",
+        "fail_reasons",
+    ]
     ordered = [c for c in cols if c in df.columns]
     return (
         df.sort_values(["fail_count", "miss_score"], ascending=[True, True])[ordered]
@@ -563,7 +572,8 @@ else:
                 st.dataframe(closest_df, use_container_width=True)
                 for _, r in closest_df.iterrows():
                     st.markdown(
-                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['league_tempo_id']}): "
+                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['league_tempo_id']}, "
+                        f"primary {r['p_score']} / secondary {r['s_score']}): "
                         f"closest to {r['nearest_miss']}; missed on {r['fail_reasons']}."
                     )
 
