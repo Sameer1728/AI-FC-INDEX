@@ -31,14 +31,14 @@ FD_COMP_MAP = {
 }
 
 APININJAS_LEAGUE_NAMES = {
-    "E0": "English Premier League",
-    "E1": "EFL Championship",
-    "SP1": "Spanish La Liga",
-    "SP2": "Segunda Division",
-    "I1": "Serie A",
-    "I2": "Serie B",
-    "SC0": "Scottish Premiership",
-    "P1": "Primeira Liga",
+    "E0": "epl",
+    "E1": "championship",
+    "SP1": "laliga",
+    "SP2": "laliga2",
+    "I1": "seriea",
+    "I2": "serieb",
+    "SC0": "scottishpremiership",
+    "P1": "primeiraliga",
 }
 
 TIER1_DIVS = {
@@ -218,17 +218,6 @@ def format_score_with_result(p_score: str, s_score: str, status: str, actual_sco
     return base
 
 
-def _map_ninjas_status(raw_status: str) -> str:
-    s = str(raw_status or "").strip().upper()
-    if s in {"FT", "FINAL", "FINISHED", "AET", "PEN"}:
-        return "FINISHED"
-    if s in {"HT", "PAUSED"}:
-        return "PAUSED"
-    if s in {"LIVE", "IN_PLAY", "1H", "2H"}:
-        return "IN_PLAY"
-    return s or "SCHEDULED"
-
-
 def fetch_csv(url: str) -> pd.DataFrame:
     headers = {"User-Agent": "Mozilla/5.0"}
     r = requests.get(url, headers=headers, timeout=20)
@@ -328,66 +317,73 @@ def fetch_apininjas_fixtures(
     errors = []
     last_status = None
 
+    date_list = pd.date_range(date_from, date_to).strftime("%Y-%m-%d").tolist()
+
     for div in active_divs:
-        league_name = APININJAS_LEAGUE_NAMES.get(div)
-        if not league_name:
+        league_slug = APININJAS_LEAGUE_NAMES.get(div)
+        if not league_slug:
             continue
-        try:
-            r = requests.get(
-                f"{APININJAS_BASE_URL}/sportsgames",
-                headers=headers,
-                params={"sport": "soccer", "league": league_name},
-                timeout=20,
-            )
-            last_status = r.status_code
-            if r.status_code != 200:
-                errors.append(f"{div} ({r.status_code}): {r.text[:120]}")
-                continue
-
-            payload = r.json()
-            games = payload if isinstance(payload, list) else payload.get("games", []) or []
-
-            for g in games:
-                raw_date = str(g.get("date") or g.get("start_time") or "")
-                parsed = pd.to_datetime(raw_date, errors="coerce")
-                if pd.isna(parsed):
-                    continue
-                d_str = parsed.strftime("%Y-%m-%d")
-                if not (date_from <= d_str <= date_to):
+        for d_str in date_list:
+            try:
+                r = requests.get(
+                    f"{APININJAS_BASE_URL}/soccermatches",
+                    headers=headers,
+                    params={"league": league_slug, "date": d_str},
+                    timeout=20,
+                )
+                last_status = r.status_code
+                if r.status_code != 200:
+                    errors.append(f"{div} {d_str} ({r.status_code}): {r.text[:160]}")
                     continue
 
-                kick_off = parsed.strftime("%H:%M") if "T" in raw_date or ":" in raw_date else "TBD"
-                status = _map_ninjas_status(g.get("status"))
-                home_team = g.get("home") or g.get("home_team") or (g.get("teams") or {}).get("home")
-                away_team = g.get("away") or g.get("away_team") or (g.get("teams") or {}).get("away")
+                games = r.json()
+                if not isinstance(games, list):
+                    continue
 
-                h_score = g.get("home_score")
-                a_score = g.get("away_score")
-                actual_score = ""
-                if h_score is not None and a_score is not None and str(h_score) != "" and str(a_score) != "":
-                    actual_score = f"{h_score}-{a_score}"
-                    if status == "PAUSED":
-                        actual_score += " HT"
+                for g in games:
+                    raw_start = str(g.get("start_time") or "")
+                    parsed = pd.to_datetime(raw_start, errors="coerce")
+                    kick_off = parsed.strftime("%H:%M") if pd.notna(parsed) else "TBD"
+                    match_date = str(g.get("date") or d_str)
 
-                code_label = f"AN:{div}"
-                if code_label not in codes:
-                    codes.append(code_label)
+                    raw_status = str(g.get("status") or "").strip().lower()
+                    if raw_status == "final":
+                        status = "FINISHED"
+                    elif raw_status == "in_progress":
+                        status = "IN_PLAY"
+                    else:
+                        status = raw_status.upper() or "SCHEDULED"
 
-                rows.append({
-                    "Div": div,
-                    "League": active_divs[div],
-                    "Date": d_str,
-                    "KickOff": kick_off,
-                    "ParsedDate": parsed.normalize(),
-                    "HomeTeam": home_team,
-                    "AwayTeam": away_team,
-                    "Status": status,
-                    "ActualScore": actual_score,
-                })
-        except Exception as e:
-            errors.append(f"{div}: {e}")
+                    home_obj = g.get("home_team") or {}
+                    away_obj = g.get("away_team") or {}
+                    home_team = home_obj.get("name") if isinstance(home_obj, dict) else str(home_obj)
+                    away_team = away_obj.get("name") if isinstance(away_obj, dict) else str(away_obj)
 
-    return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:3]), last_status
+                    h_score = g.get("home_score")
+                    a_score = g.get("away_score")
+                    actual_score = ""
+                    if isinstance(h_score, (int, float)) and isinstance(a_score, (int, float)):
+                        actual_score = f"{int(h_score)}-{int(a_score)}"
+
+                    code_label = f"AN:{div}"
+                    if code_label not in codes:
+                        codes.append(code_label)
+
+                    rows.append({
+                        "Div": div,
+                        "League": active_divs[div],
+                        "Date": match_date,
+                        "KickOff": kick_off,
+                        "ParsedDate": pd.to_datetime(match_date, errors="coerce"),
+                        "HomeTeam": home_team,
+                        "AwayTeam": away_team,
+                        "Status": status,
+                        "ActualScore": actual_score,
+                    })
+            except Exception as e:
+                errors.append(f"{div} {d_str}: {e}")
+
+    return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:5]), last_status
 
 
 @st.cache_data(ttl=60, show_spinner=False)
