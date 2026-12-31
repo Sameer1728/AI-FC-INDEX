@@ -267,6 +267,7 @@ LOCAL_FIXTURES_CSV = "fixtures.csv"
 
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
 APININJAS_KEY = st.secrets.get("APININJAS_KEY", os.getenv("APININJAS_KEY", ""))
+GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
 
 FD_COMP_MAP = {
     "PL": "E0",
@@ -1477,6 +1478,80 @@ else:
 
             if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
                 st.dataframe(rejected_df, width="stretch")
+
+        # --- 6. In-App AI Quantitative Analyst Chat (Gemini) ---
+        st.subheader("6. AI Quantitative Analyst Chat")
+        if not GEMINI_API_KEY:
+            st.info(
+                'Add `GEMINI_API_KEY = "your_key"` in **Manage app → Settings → Secrets** '
+                "to enable the built-in AI Analyst chat."
+            )
+        else:
+            slate_cols = [
+                "Match", "League", "KickOff", "p_score", "s_score",
+                "ActualScore", "density", "combined_xg", "away_xg_share",
+                "xg_diff", "Filter Status", "fail_reasons",
+            ]
+            available_cols = [c for c in slate_cols if c in master_df.columns]
+            slate_context = master_df[available_cols].to_markdown(index=False)
+
+            system_instruction = (
+                f"Today's Date: {target_date}\n"
+                "You are an elite quantitative football analyst specialized in exact-score modeling, "
+                "asymmetric xG dominance, low-variance filtering, and bankroll preservation.\n"
+                "Use the live slate table below from the user's Quant Football Engine to answer questions "
+                "concisely, analytically, and without forcing bets on high-variance matches.\n\n"
+                f"LIVE SLATE DATA:\n{slate_context}"
+            )
+
+            if "qfe_chat_messages" not in st.session_state:
+                st.session_state.qfe_chat_messages = []
+
+            for msg in st.session_state.qfe_chat_messages:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+
+            if st.session_state.qfe_chat_messages and st.button("Clear AI Chat", key="clear_qfe_chat"):
+                st.session_state.qfe_chat_messages = []
+                st.rerun()
+
+            user_prompt = st.chat_input(
+                "Ask about today's slate (e.g., 'Why did Rangers pass?', 'Review the 30/12 results')..."
+            )
+            if user_prompt:
+                st.session_state.qfe_chat_messages.append({"role": "user", "content": user_prompt})
+                with st.chat_message("user"):
+                    st.markdown(user_prompt)
+
+                contents = [
+                    {
+                        "role": "user" if m["role"] == "user" else "model",
+                        "parts": [{"text": m["content"]}],
+                    }
+                    for m in st.session_state.qfe_chat_messages
+                ]
+
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": contents,
+                }
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Analyzing slate..."):
+                        try:
+                            resp = requests.post(
+                                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+                                json=payload,
+                                timeout=30,
+                            )
+                            resp.raise_for_status()
+                            data = resp.json()
+                            reply = data["candidates"][0]["content"]["parts"][0]["text"]
+                        except Exception as e:
+                            reply = f"API Error: {e}"
+                        st.markdown(reply)
+
+                st.session_state.qfe_chat_messages.append({"role": "assistant", "content": reply})
 
 st.markdown("---")
 st.markdown(
