@@ -338,6 +338,9 @@ MIN_PAIRED_GAMES = 2
 
 WATCHLIST_MAX_COMBINED_XG = 2.20
 WATCHLIST_MIN_DENSITY = 25.0
+MAX_TIER3_COMBINED_XG = 3.00
+WATCHLIST_MIN_AWAY_SHARE = 0.35
+WATCHLIST_MAX_AWAY_SHARE = 0.60
 
 LIVE_STATUSES = {"IN_PLAY", "PAUSED", "LIVE"}
 
@@ -905,6 +908,8 @@ def evaluate_filters(
 
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
+        if div in (SCOTTISH_DIVS.keys() | TIER3_DIVS.keys()) and row["combined_xg"] > MAX_TIER3_COMBINED_XG:
+            reasons.append(f"tier-3 blowout cap ({row['combined_xg']:.2f} vs {MAX_TIER3_COMBINED_XG:.2f} max)")
         if require_min_sample and (int(row["h_n"]) < MIN_TEAM_SAMPLE or int(row["a_n"]) < MIN_TEAM_SAMPLE):
             reasons.append(f"low sample fallback (H:{int(row['h_n'])}, A:{int(row['a_n'])} < {MIN_TEAM_SAMPLE})")
         if row["Match"] in regime_blocked_matches:
@@ -942,6 +947,7 @@ def evaluate_filters(
             and row["Match"] not in flagged_matches
             and row["density"] >= WATCHLIST_MIN_DENSITY
             and row["combined_xg"] <= WATCHLIST_MAX_COMBINED_XG
+            and WATCHLIST_MIN_AWAY_SHARE <= row["away_xg_share"] <= WATCHLIST_MAX_AWAY_SHARE
         )
 
         passed_flags.append(strict_pass)
@@ -983,6 +989,9 @@ def build_closest_table(
     scores, counts, nearest = [], [], []
     for _, row in df.iterrows():
         misses = []
+        if row["league_tempo_id"] in (SCOTTISH_DIVS.keys() | TIER3_DIVS.keys()) and row["combined_xg"] > MAX_TIER3_COMBINED_XG:
+            gap = row["combined_xg"] - MAX_TIER3_COMBINED_XG
+            misses.append((gap / 0.50, f"tier-3 blowout cap off by +{gap:.2f}"))
         if int(row["h_n"]) < MIN_TEAM_SAMPLE or int(row["a_n"]) < MIN_TEAM_SAMPLE:
             misses.append((3.0, f"low sample (H:{int(row['h_n'])}, A:{int(row['a_n'])})"))
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
@@ -1340,8 +1349,9 @@ else:
         if not watchlist_df.empty:
             st.subheader("1b. WATCHLIST (High-Density Near-Misses)")
             st.caption(
-                f"Balanced draws / low-variance matches meeting Top-2 ≥ {WATCHLIST_MIN_DENSITY:.1f}% "
-                f"and Combined xG ≤ {WATCHLIST_MAX_COMBINED_XG:.2f}. Excluded from the strict double."
+                f"Balanced draws / low-variance matches meeting Top-2 ≥ {WATCHLIST_MIN_DENSITY:.1f}%, "
+                f"Combined xG ≤ {WATCHLIST_MAX_COMBINED_XG:.2f}, and Away xG Share "
+                f"{WATCHLIST_MIN_AWAY_SHARE:.0%}–{WATCHLIST_MAX_AWAY_SHARE:.0%}. Excluded from the strict double."
             )
             render_html_table(watchlist_df, max_height_px=260)
 
@@ -1465,7 +1475,7 @@ st.markdown(
     f"""
     **League Short Codes & Rules**
     - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
-    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
+    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double (and Combined xG ≤ {MAX_TIER3_COMBINED_XG:.2f}) unless joint probability clears the override threshold.
     - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary` (`✅` = Primary hit, `✔︎` = Secondary hit); live games display `🔴 X-Y` (or `HT`).
     """
