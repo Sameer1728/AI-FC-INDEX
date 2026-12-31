@@ -13,6 +13,7 @@ st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
 SEASON_CODE = "2627"
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
+LOCAL_FIXTURES_CSV = "fixtures.csv"
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
 
 FD_COMP_MAP = {
@@ -37,24 +38,26 @@ EXPANDED_DIVS = {
     "E1": "EFL Championship (England)",
 }
 
-# Gate 1: League-Tempo Gate
+# Variable 1: Structured / low-tempo division whitelist
+TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
 
-# Gates 2-6: Quantitative thresholds
-MAX_AWAY_XG_SHARE = 0.40       # Gate 2: Away xG Share Ceiling (<= 40%)
-MAX_CONVERSION = 0.22          # Gate 3: 3-Game Shooting Conversion Outlier (<= 22%)
-MIN_SHOTS_FOR_CONV = 15        # Gate 3: Minimum total shots over last 3 games to trigger check
-MIN_DOMINANCE_DIFF = 0.90      # Gate 4: Asymmetric Dominance Index (Home xG - Away xG >= +0.90)
-MAX_LOW_VAR_XG = 1.90          # Gate 5: Ultra-Low Variance Combined xG (<= 1.90)
-MAX_HOME_XGA = 1.00            # Gate 5: Ultra-Low Variance Home xGA (<= 1.00)
-MIN_TOP2_DENSITY = 25.0        # Gate 6: Dixon-Coles Top-2 Density (>= 25.0%)
-RHO = -0.11                    # Gate 6: Dixon-Coles low-score correlation
+# Rolling windows & thresholds
+ROLLING_WINDOW = 10
+CONV_WINDOW = 3
+MIN_SHOTS_FOR_CONV = 15
+MAX_AWAY_XG_SHARE = 0.40       # Variable 5: away_xg_share <= 0.40
+MAX_CONVERSION = 0.22          # Variable 8: shot_conversion <= 0.22
+MIN_DOMINANCE_DIFF = 0.90      # Variable 6: xg_diff >= +0.90
+MAX_LOW_VAR_XG = 1.90          # Variable 4: combined_xg <= 1.90
+MAX_HOME_XGA = 1.00            # Variable 7: home_xga <= 1.00
+MIN_TOP2_DENSITY = 25.0        # Dixon-Coles Top-2 >= 25.0%
+RHO = -0.11                    # Dixon-Coles correlation factor
+MIN_PAIRED_GAMES = 2           # Dual-match pairing lock
 
-# Gate 7: Dual-Match Pairing Rule
-MIN_PAIRED_GAMES = 2
+ODDS_COLS = ["PSH", "PSD", "PSA", "B365H", "B365D", "B365A"]
 
 TEAM_ALIASES = {
-    # England (E0 / E1)
     "afc bournemouth": "bournemouth",
     "brighton hove albion": "brighton",
     "brighton and hove albion": "brighton",
@@ -75,7 +78,6 @@ TEAM_ALIASES = {
     "queens park rangers": "qpr",
     "preston north end": "preston",
     "west bromwich albion": "west brom",
-    # Spain (SP1 / SP2)
     "atletico madrid": "ath madrid",
     "athletic club": "ath bilbao",
     "real betis balompie": "betis",
@@ -86,7 +88,6 @@ TEAM_ALIASES = {
     "rayo vallecano": "rayo vallecano",
     "real sociedad de futbol": "sociedad",
     "real valladolid cf": "valladolid",
-    # Italy (I1 / I2)
     "internazionale": "inter",
     "fc internazionale milano": "inter",
     "ac milan": "milan",
@@ -94,7 +95,6 @@ TEAM_ALIASES = {
     "ss lazio": "lazio",
     "ssc napoli": "napoli",
     "hellas verona": "verona",
-    # Portugal (P1)
     "sporting cp": "sporting lisbon",
     "sporting clube de portugal": "sporting lisbon",
     "sl benfica": "benfica",
@@ -105,7 +105,6 @@ TEAM_ALIASES = {
     "gil vicente fc": "gil vicente",
     "casa pia ac": "casa pia",
     "cf estrela da amadora": "estrela",
-    # Scotland (SC0)
     "heart of midlothian": "hearts",
     "hibernian fc": "hibernian",
     "celtic fc": "celtic",
@@ -130,6 +129,26 @@ def fetch_csv(url: str) -> pd.DataFrame:
     return pd.read_csv(io.StringIO(r.text), encoding="latin1")
 
 
+def implied_probs_from_row(row: pd.Series) -> dict:
+    for h_col, d_col, a_col, prefix in [
+        ("PSH", "PSD", "PSA", "pinnacle"),
+        ("B365H", "B365D", "B365A", "b365"),
+    ]:
+        h_odds = row.get(h_col)
+        d_odds = row.get(d_col)
+        a_odds = row.get(a_col)
+        if pd.notna(h_odds) and pd.notna(d_odds) and pd.notna(a_odds) and min(h_odds, d_odds, a_odds) > 1.0:
+            inv_h, inv_d, inv_a = 1.0 / h_odds, 1.0 / d_odds, 1.0 / a_odds
+            overround = inv_h + inv_d + inv_a
+            return {
+                "odds_source": prefix,
+                "imp_h": round((inv_h / overround) * 100, 1),
+                "imp_d": round((inv_d / overround) * 100, 1),
+                "imp_a": round((inv_a / overround) * 100, 1),
+            }
+    return {"odds_source": "none", "imp_h": np.nan, "imp_d": np.nan, "imp_a": np.nan}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_all_history(div_items: tuple[tuple[str, str], ...]) -> pd.DataFrame:
     frames = []
@@ -142,7 +161,7 @@ def load_all_history(div_items: tuple[tuple[str, str], ...]) -> pd.DataFrame:
             df["ParsedDate"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
             df["HomeNorm"] = df["HomeTeam"].map(normalize_team_name)
             df["AwayNorm"] = df["AwayTeam"].map(normalize_team_name)
-            for c in ["HS", "AS"]:
+            for c in ["HS", "AS", *ODDS_COLS]:
                 if c not in df.columns:
                     df[c] = np.nan
             frames.append(df)
@@ -151,6 +170,28 @@ def load_all_history(div_items: tuple[tuple[str, str], ...]) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True).sort_values("ParsedDate")
+
+
+def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.DataFrame:
+    if not os.path.exists(LOCAL_FIXTURES_CSV):
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(LOCAL_FIXTURES_CSV, encoding="latin1")
+        if "Div" not in df.columns or "Date" not in df.columns:
+            return pd.DataFrame()
+        df["ParsedDate"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
+        start = pd.to_datetime(date_from)
+        end = pd.to_datetime(date_to)
+        mask = df["Div"].isin(active_divs.keys()) & df["ParsedDate"].between(start, end)
+        sub = df[mask].copy()
+        if sub.empty:
+            return pd.DataFrame()
+        sub["League"] = sub["Div"].map(active_divs)
+        sub["Date"] = sub["ParsedDate"].dt.strftime("%Y-%m-%d")
+        sub["Status"] = sub.get("Status", "CSV_SCHEDULED")
+        return sub[["Div", "League", "Date", "ParsedDate", "HomeTeam", "AwayTeam", "Status"]]
+    except Exception:
+        return pd.DataFrame()
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -162,6 +203,7 @@ def fetch_fixtures_payload(
 ) -> tuple[pd.DataFrame, dict]:
     active_divs = dict(div_items)
     meta = {
+        "source": "api",
         "status": None,
         "raw_count": 0,
         "mapped_count": 0,
@@ -169,7 +211,13 @@ def fetch_fixtures_payload(
         "error": "",
     }
     if not token:
-        meta["error"] = "Missing FOOTBALL_DATA_TOKEN in Streamlit secrets or environment."
+        local_df = load_local_fixtures(date_from, date_to, active_divs)
+        if not local_df.empty:
+            meta["source"] = LOCAL_FIXTURES_CSV
+            meta["raw_count"] = len(local_df)
+            meta["mapped_count"] = len(local_df)
+            return local_df, meta
+        meta["error"] = "Missing FOOTBALL_DATA_TOKEN and no matching fixtures.csv found."
         return pd.DataFrame(), meta
 
     try:
@@ -208,13 +256,19 @@ def fetch_fixtures_payload(
         meta["mapped_count"] = len(rows)
         return pd.DataFrame(rows), meta
     except Exception as e:
+        local_df = load_local_fixtures(date_from, date_to, active_divs)
+        if not local_df.empty:
+            meta["source"] = f"{LOCAL_FIXTURES_CSV} (fallback)"
+            meta["raw_count"] = len(local_df)
+            meta["mapped_count"] = len(local_df)
+            meta["error"] = f"API fallback: {e}"
+            return local_df, meta
         meta["error"] = str(e)
         return pd.DataFrame(), meta
 
 
 def recent_conversion(lg_df: pd.DataFrame, team_norm: str) -> tuple[float | None, int]:
-    """Compute goals / shots over a team's last 3 matches (home or away)."""
-    tm = lg_df[(lg_df["HomeNorm"] == team_norm) | (lg_df["AwayNorm"] == team_norm)].tail(3)
+    tm = lg_df[(lg_df["HomeNorm"] == team_norm) | (lg_df["AwayNorm"] == team_norm)].tail(CONV_WINDOW)
     if tm.empty:
         return None, 0
     goals = np.where(tm["HomeNorm"] == team_norm, tm["FTHG"], tm["FTAG"])
@@ -272,46 +326,51 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         h_norm = normalize_team_name(r["HomeTeam"])
         a_norm = normalize_team_name(r["AwayTeam"])
 
-        hh = lg[lg["HomeNorm"] == h_norm].tail(10)
-        aa = lg[lg["AwayNorm"] == a_norm].tail(10)
+        hh = lg[lg["HomeNorm"] == h_norm].tail(ROLLING_WINDOW)
+        aa = lg[lg["AwayNorm"] == a_norm].tail(ROLLING_WINDOW)
 
         h_att = (hh["FTHG"].mean() / lh) if len(hh) >= 3 else 1.0
         a_def = (aa["FTHG"].mean() / lh) if len(aa) >= 3 else 1.0
         a_att = (aa["FTAG"].mean() / la) if len(aa) >= 3 else 1.0
         h_def = (hh["FTAG"].mean() / la) if len(hh) >= 3 else 1.0
 
-        h_xg = round(h_att * a_def * lh, 3)
-        a_xg = round(a_att * h_def * la, 3)
-        h_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= 3 else round(la, 3)
-        comb = round(h_xg + a_xg, 2)
-        a_share = round(a_xg / comb, 3) if comb > 0 else 1.0
-        diff = round(h_xg - a_xg, 2)
+        home_xg = round(h_att * a_def * lh, 3)
+        away_xg = round(a_att * h_def * la, 3)
+        combined_xg = round(home_xg + away_xg, 2)
+        away_xg_share = round(away_xg / combined_xg, 3) if combined_xg > 0 else 1.0
+        xg_diff = round(home_xg - away_xg, 2)
+        home_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= 3 else round(la, 3)
 
         h_conv, h_shots3 = recent_conversion(lg, h_norm)
         a_conv, a_shots3 = recent_conversion(lg, a_norm)
+        conv_candidates = [c for c in (h_conv, a_conv) if c is not None]
+        shot_conversion = max(conv_candidates) if conv_candidates else np.nan
 
-        dc = dixon_coles(h_xg, a_xg)
+        latest_home_row = hh.iloc[-1] if not hh.empty else pd.Series(dtype=object)
+        odds_info = implied_probs_from_row(latest_home_row)
+
+        dc = dixon_coles(home_xg, away_xg)
 
         results.append({
             "Date": r["Date"],
-            "Div": div,
+            "league_tempo_id": div,
             "League": r["League"],
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
             "Status": r.get("Status", ""),
             "h_n": int(len(hh)),
             "a_n": int(len(aa)),
-            "h_xg": h_xg,
-            "a_xg": a_xg,
-            "comb": comb,
-            "a_share": a_share,
-            "diff": diff,
-            "h_xga": h_xga,
-            "h_conv3": h_conv,
+            "home_xg": home_xg,
+            "away_xg": away_xg,
+            "combined_xg": combined_xg,
+            "away_xg_share": away_xg_share,
+            "xg_diff": xg_diff,
+            "home_xga": home_xga,
+            "shot_conversion": shot_conversion,
             "h_shots3": h_shots3,
-            "a_conv3": a_conv,
             "a_shots3": a_shots3,
             **dc,
+            **odds_info,
         })
     return pd.DataFrame(results)
 
@@ -324,32 +383,21 @@ def evaluate_filters(preds_df: pd.DataFrame, tempo_block_enabled: bool = True) -
     passed_flags = []
     for _, row in preds_df.iterrows():
         reasons = []
+        div = row["league_tempo_id"]
 
-        # Gate 1: League-Tempo Gate
-        if tempo_block_enabled and row["Div"] in BLOCKED_TEMPO_DIVS:
-            reasons.append(f"G1: tempo_block ({row['Div']})")
-
-        # Gate 2: Away xG Share Ceiling
-        if row["a_share"] > MAX_AWAY_XG_SHARE:
-            reasons.append(f"G2: a_share>{MAX_AWAY_XG_SHARE:.2f} ({row['a_share']:.3f})")
-
-        # Gate 3: 3-Game Shooting Conversion Outlier Filter
-        if row["h_conv3"] is not None and row["h_shots3"] >= MIN_SHOTS_FOR_CONV and row["h_conv3"] > MAX_CONVERSION:
-            reasons.append(f"G3: h_conv3>{MAX_CONVERSION:.2f} ({row['h_conv3']:.3f}/{row['h_shots3']}sh)")
-        if row["a_conv3"] is not None and row["a_shots3"] >= MIN_SHOTS_FOR_CONV and row["a_conv3"] > MAX_CONVERSION:
-            reasons.append(f"G3: a_conv3>{MAX_CONVERSION:.2f} ({row['a_conv3']:.3f}/{row['a_shots3']}sh)")
-
-        # Gate 4: Asymmetric Dominance Index
-        if row["diff"] < MIN_DOMINANCE_DIFF:
-            reasons.append(f"G4: diff<{MIN_DOMINANCE_DIFF:.2f} ({row['diff']:.2f})")
-
-        # Gate 5: Ultra-Low Variance Index
-        if row["comb"] > MAX_LOW_VAR_XG:
-            reasons.append(f"G5: comb>{MAX_LOW_VAR_XG:.2f} ({row['comb']:.2f})")
-        if row["h_xga"] > MAX_HOME_XGA:
-            reasons.append(f"G5: h_xga>{MAX_HOME_XGA:.2f} ({row['h_xga']:.3f})")
-
-        # Gate 6: Dixon-Coles Poisson Peak Density
+        if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
+            reasons.append(f"G1: tempo_whitelist ({div})")
+        if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
+            reasons.append(f"G2: away_xg_share>{MAX_AWAY_XG_SHARE:.2f} ({row['away_xg_share']:.3f})")
+        if pd.notna(row["shot_conversion"]) and max(row["h_shots3"], row["a_shots3"]) >= MIN_SHOTS_FOR_CONV:
+            if row["shot_conversion"] > MAX_CONVERSION:
+                reasons.append(f"G3: shot_conversion>{MAX_CONVERSION:.2f} ({row['shot_conversion']:.3f})")
+        if row["xg_diff"] < MIN_DOMINANCE_DIFF:
+            reasons.append(f"G4: xg_diff<{MIN_DOMINANCE_DIFF:.2f} ({row['xg_diff']:.2f})")
+        if row["combined_xg"] > MAX_LOW_VAR_XG:
+            reasons.append(f"G5: combined_xg>{MAX_LOW_VAR_XG:.2f} ({row['combined_xg']:.2f})")
+        if row["home_xga"] > MAX_HOME_XGA:
+            reasons.append(f"G5: home_xga>{MAX_HOME_XGA:.2f} ({row['home_xga']:.3f})")
         if row["density"] < MIN_TOP2_DENSITY:
             reasons.append(f"G6: density<{MIN_TOP2_DENSITY:.1f}% ({row['density']:.2f}%)")
 
@@ -403,13 +451,13 @@ hist_df = load_all_history(div_items)
 fixtures_df, meta = fetch_fixtures_payload(date_from, date_to, div_items, FOOTBALL_DATA_TOKEN)
 
 st.caption(
-    f"Debug: mode={'NORMAL' if is_normal else 'EXPANDED'} token_set={bool(FOOTBALL_DATA_TOKEN)} "
-    f"range={date_from}..{date_to} status={meta['status']} raw={meta['raw_count']} "
-    f"mapped={meta['mapped_count']} codes={meta['codes']}"
+    f"Debug: mode={'NORMAL' if is_normal else 'EXPANDED'} source={meta['source']} "
+    f"token_set={bool(FOOTBALL_DATA_TOKEN)} range={date_from}..{date_to} "
+    f"status={meta['status']} raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
 )
 
 if meta["error"]:
-    st.warning(f"API error: {meta['error']}")
+    st.warning(f"API notice: {meta['error']}")
 
 filtered_df = pd.DataFrame()
 rejected_df = pd.DataFrame()
@@ -425,24 +473,23 @@ else:
         total_projected = len(preds_df)
         filtered_df, rejected_df = evaluate_filters(preds_df, tempo_block_enabled=tempo_block_enabled)
 
-        # Gate 7: Dual-Match Pairing Rule
         if len(filtered_df) >= MIN_PAIRED_GAMES:
             per_match_stake = round(daily_bankroll / len(filtered_df), 2)
             st.success(
-                f"Gate 7 PASSED: {len(filtered_df)} of {total_projected} projected games qualified. "
+                f"Pairing Lock PASSED: {len(filtered_df)} of {total_projected} games qualified. "
                 f"Split-protection staking unlocked (£{per_match_stake:.2f} per game)."
             )
             filtered_df["allocated_stake_gbp"] = per_match_stake
             st.dataframe(filtered_df, use_container_width=True)
         elif len(filtered_df) == 1:
             st.warning(
-                f"Gate 7 LOCKED (£0.00): 1 of {total_projected} games passed Gates 1–6, "
-                f"but at least {MIN_PAIRED_GAMES} independent qualifiers are required to unlock staking."
+                f"Pairing Lock (£0.00): 1 of {total_projected} games passed, "
+                f"but at least {MIN_PAIRED_GAMES} independent qualifiers are required."
             )
             filtered_df["allocated_stake_gbp"] = 0.0
             st.dataframe(filtered_df, use_container_width=True)
         else:
-            st.warning(f"0 of {total_projected} projected games passed Gates 1–6. Staking locked at £0.00.")
+            st.warning(f"0 of {total_projected} projected games passed active gates. Staking locked at £0.00.")
 
         if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_toggle"):
             st.dataframe(rejected_df, use_container_width=True)
@@ -450,15 +497,15 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **Search Scope & 7 Quantitative Filter Gates**
-    - **Normal Search (Tier 1):** `SP1` (La Liga), `I1` (Serie A), `E0` (Premier League — auto-blocked by Gate 1 tempo cap).
-    - **Expanded Search (8 Leagues):** Adds `SP2` (Segunda División), `I2` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga), and `E1` (EFL Championship).
-    - **Gate 1 — League-Tempo Gate:** Disqualifies `{', '.join(sorted(BLOCKED_TEMPO_DIVS))}` when enabled.
-    - **Gate 2 — Away xG Share Ceiling (`a_share <= {MAX_AWAY_XG_SHARE:.2f}`):** Rejects games where away xG exceeds 40% of total match xG (`a_xg / comb`).
-    - **Gate 3 — 3-Game Shooting Conversion Outlier (`conv3 <= {MAX_CONVERSION:.2f}` with `>= {MIN_SHOTS_FOR_CONV}` shots):** Checks each team's last 3 matches (`goals / shots`) using CSV `HS`/`AS` data.
-    - **Gate 4 — Asymmetric Dominance Index (`diff >= +{MIN_DOMINANCE_DIFF:.2f}`):** Requires `h_xg - a_xg >= 0.90`.
-    - **Gate 5 — Ultra-Low Variance Index (`comb <= {MAX_LOW_VAR_XG:.2f}` & `h_xga <= {MAX_HOME_XGA:.2f}`):** Caps total projected goals and home recent goals conceded average.
-    - **Gate 6 — Dixon-Coles Poisson Peak Density (`density >= {MIN_TOP2_DENSITY:.1f}%`):** 6×6 score matrix with `ρ = {RHO}`; top two scorelines must sum to at least 25%.
-    - **Gate 7 — Dual-Match Pairing Rule (`>= {MIN_PAIRED_GAMES}` Passed Games):** Locks split-protection staking at **£0.00** unless at least two games pass Gates 1–6.
+    **Data Sources & 8-Variable Methodology**
+    - **Live Sources:** Historical results and rolling shot counts (`FTHG`, `FTAG`, `HS`, `AS`, plus `PSH`/`PSD`/`PSA` or `B365H`/`B365D`/`B365A` implied probabilities when present) are pulled from `football-data.co.uk` season `{SEASON_CODE}` CSVs. Fixtures come from `football-data.org` v4 with automatic fallback to local `{LOCAL_FIXTURES_CSV}` if present.
+    - **1. `league_tempo_id`:** Division code checked against `{', '.join(sorted(TEMPO_WHITELIST))}` (with `{', '.join(sorted(BLOCKED_TEMPO_DIVS))}` blocked when Tempo block is enabled).
+    - **2. `home_xg` & 3. `away_xg`:** Rolling `{ROLLING_WINDOW}`-game venue-specific attack/defense ratios multiplied by league home/away baselines.
+    - **4. `combined_xg` (`<= {MAX_LOW_VAR_XG:.2f}`):** `home_xg + away_xg`.
+    - **5. `away_xg_share` (`<= {MAX_AWAY_XG_SHARE:.2f}`):** `away_xg / combined_xg`.
+    - **6. `xg_diff` (`>= +{MIN_DOMINANCE_DIFF:.2f}`):** `home_xg - away_xg`.
+    - **7. `home_xga` (`<= {MAX_HOME_XGA:.2f}`):** Rolling `{ROLLING_WINDOW}`-game home goals conceded average.
+    - **8. `shot_conversion` (`<= {MAX_CONVERSION:.2f}` with `>= {MIN_SHOTS_FOR_CONV}` shots):** Rolling `{CONV_WINDOW}`-game goals-to-shots ratio.
+    - **Dixon-Coles & Pairing Lock:** 6×6 grid (`ρ = {RHO}`), Top-2 density `>= {MIN_TOP2_DENSITY:.1f}%`, and `>= {MIN_PAIRED_GAMES}` qualifiers on the same matchday before unlocking stakes.
     """
 )
