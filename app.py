@@ -26,22 +26,31 @@ FD_COMP_MAP = {
     "ELC": "E1",   # Championship
 }
 
+# 3-Tier League Hierarchy
 TIER1_DIVS = {
-    "SP1": "La Liga (Spain)",
-    "I1": "Serie A (Italy)",
-    "E0": "Premier League (England)",
+    "SP1": "Spanish La Liga",
+    "I1": "Italian Serie A",
+    "E0": "English Premier League",
 }
-EXPANDED_DIVS = {
-    "SP2": "Segunda Division (Spain)",
-    "I2": "Serie B (Italy)",
+TIER2_DIVS = {
+    "SP2": "Spanish Segunda División",
+    "I2": "Italian Serie B",
+    "E1": "EFL Championship",
+}
+TIER3_DIVS = {
     "SC0": "Scottish Premiership",
-    "P1": "Primeira Liga (Portugal)",
-    "E1": "EFL Championship (England)",
+    "P1": "Portuguese Primeira Liga",
 }
 
-# League Tempo Scope
+LEAGUE_TIERS = {
+    **{k: "Tier-1 (Core)" for k in TIER1_DIVS},
+    **{k: "Tier-2 (Expanded)" for k in TIER2_DIVS},
+    **{k: "Tier-3 (Restricted)" for k in TIER3_DIVS},
+}
+
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
+MAX_TIER3_PER_DOUBLE = 1       # SC0 & P1 capped at max 1 leg per double
 
 # Rolling windows & quantitative thresholds
 ROLLING_WINDOW = 10
@@ -65,7 +74,6 @@ DOUBLE_COMBO_WEIGHTS = {
     "S+P": 0.16,
     "S+S": 0.12,
 }
-SINGLE_COVER_WEIGHT = 0.25     # 50% split evenly across 2 primary cover bets
 
 ODDS_COLS = ["PSH", "PSD", "PSA", "B365H", "B365D", "B365A"]
 
@@ -372,6 +380,7 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
             "Date": r["Date"],
             "KickOff": r.get("KickOff", "TBD"),
             "league_tempo_id": div,
+            "Tier": LEAGUE_TIERS.get(div, "Unknown"),
             "League": r["League"],
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
@@ -414,7 +423,6 @@ def evaluate_filters(
         div = row["league_tempo_id"]
         reasons = []
 
-        # Hard disqualification gates
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
         if row["Match"] in flagged_matches:
@@ -427,7 +435,6 @@ def evaluate_filters(
         if row["density"] < MIN_TOP2_DENSITY:
             reasons.append(f"scoreline concentration ({row['density']:.1f}% vs {MIN_TOP2_DENSITY:.1f}% min)")
 
-        # Qualifying indexes
         pass_index_a = (row["xg_diff"] >= MIN_DOMINANCE_DIFF) and (row["home_xg_share"] >= MIN_HOME_XG_SHARE)
         pass_index_b = (row["combined_xg"] <= MAX_LOW_VAR_XG) and (row["home_xga"] <= MAX_HOME_XGA)
 
@@ -507,6 +514,7 @@ def build_closest_table(
 
     cols = [
         "Date",
+        "Tier",
         "league_tempo_id",
         "HomeTeam",
         "AwayTeam",
@@ -537,9 +545,17 @@ def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
 
     best_pair = None
     best_score = (-1.0, -1.0, -1.0)
+    tier3_blocked_pairs = 0
 
     for idx1, idx2 in itertools.combinations(range(len(passed_df)), 2):
         r1, r2 = passed_df.iloc[idx1], passed_df.iloc[idx2]
+
+        # Tier-3 (Restricted) cap: max 1 leg from SC0 / P1 per double
+        t3_count = int(r1["league_tempo_id"] in TIER3_DIVS) + int(r2["league_tempo_id"] in TIER3_DIVS)
+        if t3_count > MAX_TIER3_PER_DOUBLE:
+            tier3_blocked_pairs += 1
+            continue
+
         top2_1 = float(r1["density"])
         top2_2 = float(r2["density"])
         joint_hit_pct = round((top2_1 / 100.0) * (top2_2 / 100.0) * 100.0, 2)
@@ -574,10 +590,16 @@ def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
                 "joint_hit_pct": joint_hit_pct,
                 "cross_league": bool(cross_league),
                 "hybrid_balanced": bool(hybrid_bonus),
+                "tier3_legs": t3_count,
                 "combos": combos,
             }
 
     if best_pair is None:
+        if tier3_blocked_pairs > 0:
+            return None, (
+                f"Locked at £0.00: passing games are all in Tier-3 (Restricted: SC0/P1), "
+                f"capped at max {MAX_TIER3_PER_DOUBLE} leg per double."
+            )
         return None, "Unable to form a valid pair."
     if best_pair["joint_hit_pct"] < MIN_JOINT_DOUBLE_PCT:
         return best_pair, (
@@ -589,11 +611,16 @@ def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
 
 st.title("Quant Football Engine")
 
-col1, col2, col3, col4, col5 = st.columns([2, 2, 2, 1.5, 1])
+col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.5, 1])
 with col1:
     league_choice = st.radio(
         "Search Mode",
-        ["Normal Search (Tier 1)", "Expanded Search (8 Leagues)"],
+        [
+            "Tier-1 Core (3 Leagues)",
+            "Tier-1 + Tier-2 (6 Leagues)",
+            "All 3 Tiers (8 Leagues)",
+        ],
+        index=2,
         horizontal=False,
     )
 with col2:
@@ -614,8 +641,13 @@ with col5:
         load_all_history.clear()
         st.rerun()
 
-is_normal = league_choice.startswith("Normal")
-active_divs = TIER1_DIVS if is_normal else {**TIER1_DIVS, **EXPANDED_DIVS}
+if league_choice.startswith("Tier-1 Core"):
+    active_divs = {**TIER1_DIVS}
+elif league_choice.startswith("Tier-1 + Tier-2"):
+    active_divs = {**TIER1_DIVS, **TIER2_DIVS}
+else:
+    active_divs = {**TIER1_DIVS, **TIER2_DIVS, **TIER3_DIVS}
+
 div_items = tuple(sorted(active_divs.items()))
 
 target_date = picked_date.strftime("%Y-%m-%d")
@@ -626,7 +658,7 @@ hist_df = load_all_history(div_items)
 fixtures_df, meta = fetch_fixtures_payload(date_from, date_to, div_items, FOOTBALL_DATA_TOKEN)
 
 st.caption(
-    f"Debug: mode={'NORMAL' if is_normal else 'EXPANDED'} source={meta['source']} "
+    f"Debug: mode='{league_choice}' source={meta['source']} "
     f"token_set={bool(FOOTBALL_DATA_TOKEN)} range={date_from}..{date_to} "
     f"status={meta['status']} raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
 )
@@ -661,6 +693,7 @@ else:
         master_view["Top-2 %"] = master_view["density"].round(2).astype(str) + "%"
         master_cols = [
             "Match",
+            "Tier",
             "League",
             "KickOff",
             "Index Applied",
@@ -698,11 +731,12 @@ else:
             total_combo_hit = round(sum(c[2] for c in pair_info["combos"]), 2)
 
             st.markdown(
-                f"- **Leg 1:** {leg1['Match']} ({leg1['league_tempo_id']}, {leg1['KickOff']}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
-                f"- **Leg 2:** {leg2['Match']} ({leg2['league_tempo_id']}, {leg2['KickOff']}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
+                f"- **Leg 1:** {leg1['Match']} ({leg1['Tier']} · {leg1['league_tempo_id']}, {leg1['KickOff']}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
+                f"- **Leg 2:** {leg2['Match']} ({leg2['Tier']} · {leg2['league_tempo_id']}, {leg2['KickOff']}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
                 f"- **Joint Double Hit Probability:** {pair_info['joint_hit_pct']:.2f}% (4-combo sum: {total_combo_hit:.2f}%) — **Status:** {pair_status}\n"
-                f"- **Independence / Balance:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
-                f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'}"
+                f"- **Independence / Risk Caps:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
+                f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'} | "
+                f"Tier-3 Legs = {pair_info['tier3_legs']}/{MAX_TIER3_PER_DOUBLE}"
             )
             st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
 
@@ -756,7 +790,7 @@ else:
                 st.dataframe(closest_df, use_container_width=True)
                 for _, r in closest_df.iterrows():
                     st.markdown(
-                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['league_tempo_id']}, "
+                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['Tier']} · {r['league_tempo_id']}, "
                         f"primary {r['p_score']} / secondary {r['s_score']}): "
                         f"closest to {r['nearest_miss']}; missed on {r['fail_reasons']}."
                     )
@@ -767,9 +801,9 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **Data Sources & Methodology Notes**
-    - **Sources:** Historical CSVs (`FTHG`, `FTAG`, `HS`, `AS`, plus Pinnacle/Bet365 implied probabilities when available) from `football-data.co.uk` season `{SEASON_CODE}`; fixtures from `football-data.org` v4 with local `{LOCAL_FIXTURES_CSV}` fallback.
-    - **Motivation Index Factor (MIF):** No live standings/table-pressure feed is wired automatically; use the manual flag box above to reject dead rubbers, injuries, suspensions, or erratic odds drift.
-    - **Gates:** Tempo whitelist `{', '.join(sorted(TEMPO_WHITELIST))}`, `away_xg_share <= {MAX_AWAY_XG_SHARE:.0%}`, 3-game conversion `<= {MAX_CONVERSION:.0%}` (on `>= {MIN_SHOTS_FOR_CONV}` shots), Dixon-Coles Top-2 `>= {MIN_TOP2_DENSITY:.1f}%` (`ρ = {RHO}`), and at least one of **Index A** (`xg_diff >= +{MIN_DOMINANCE_DIFF:.2f}` & home share `>= {MIN_HOME_XG_SHARE:.0%}`) or **Index B** (`combined_xg <= {MAX_LOW_VAR_XG:.2f}` & `home_xga <= {MAX_HOME_XGA:.2f}`).
+    **3-Tier League Scope & Risk Rules**
+    - **Tier-1 (Core):** `SP1` (Spanish La Liga), `I1` (Italian Serie A), `E0` (English Premier League — auto-blocked when **Tempo block (E0)** is enabled).
+    - **Tier-2 (Expanded):** `SP2` (Spanish Segunda División), `I2` (Italian Serie B), `E1` (EFL Championship).
+    - **Tier-3 (Restricted):** `SC0` (Scottish Premiership), `P1` (Portuguese Primeira Liga) — capped at **max {MAX_TIER3_PER_DOUBLE} leg per double** due to late-goal blowout risk.
     """
 )
