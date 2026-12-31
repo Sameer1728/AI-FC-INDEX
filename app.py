@@ -1488,6 +1488,74 @@ else:
             + "+You+are+an+elite+football+predictive+analytics+engine",
         )
 
+        DEFAULT_AUDIT_PROMPT = (
+            "Audit all Passed, Watchlist, and Closest Near-Miss games on this slate. "
+            "Check if any high-potential double-score leg was rejected over a minor threshold miss "
+            "(such as <= 0.25 xG volume or <= 3% score concentration) despite strong defensive insulation "
+            "or motivation (MIF). Ignore minor noise if a valid cross-league double can be formed, "
+            "verify live injuries/lineups across BBC Sport, Sky Sports, FBref, and Understat, "
+            "and warn me of any late-goal blowout risks before locking the final double."
+        )
+
+        with st.form("qfe_chat_form", clear_on_submit=True):
+            user_prompt = st.text_input(
+                "Ask a follow-up question",
+                placeholder="e.g., 'Explain the Aberdeen vs Motherwell miss', 'Check 50/50 staking for £100'...",
+                label_visibility="collapsed",
+            )
+            c_btn1, c_btn2, c_btn3 = st.columns([1.4, 1.4, 4])
+            with c_btn1:
+                submitted = st.form_submit_button("Ask AI Analyst")
+            with c_btn2:
+                rerun_audit = st.form_submit_button("Re-run Auto Audit")
+            with c_btn3:
+                clear_clicked = st.form_submit_button("Clear Chat")
+
+        def call_gemini_analyst(system_instruction_text: str, messages: list[dict], api_key: str) -> str:
+            contents = [
+                {
+                    "role": "user" if m["role"] == "user" else "model",
+                    "parts": [{"text": m["content"]}],
+                }
+                for m in messages
+            ]
+            payload = {
+                "system_instruction": {"parts": [{"text": system_instruction_text}]},
+                "contents": contents,
+            }
+            models = [
+                "gemini-2.5-flash",
+                "gemini-2.0-flash-lite",
+                "gemini-1.5-flash",
+            ]
+            errors = []
+            for model_name in models:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                try:
+                    resp = requests.post(
+                        url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": api_key,
+                        },
+                        json=payload,
+                        timeout=35,
+                    )
+                    if resp.status_code == 404:
+                        errors.append(f"{model_name}: 404")
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                    text = parts[0].get("text", "") if parts else ""
+                    if text:
+                        return text
+                    errors.append(f"{model_name}: empty response")
+                except Exception as e:
+                    errors.append(f"{model_name}: {e}")
+            return "API Error: " + " | ".join(errors)
+
         if not GEMINI_API_KEY:
             st.info(
                 'Add `GEMINI_API_KEY = "your_key"` in **Manage app → Settings → Secrets** '
@@ -1549,67 +1617,86 @@ Qualifying Classifications:
 LIVE SLATE DATA FROM QUANT FOOTBALL ENGINE (CSV):
 {slate_context}"""
 
-            if "qfe_chat_messages" not in st.session_state:
-                st.session_state.qfe_chat_messages = []
-
-            for msg in st.session_state.qfe_chat_messages:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
-
-            with st.form("qfe_chat_form", clear_on_submit=True):
-                user_prompt = st.text_input(
-                    "Ask about today's slate",
-                    placeholder="e.g., 'Run the full review on today's slate', 'Compare with the 30/12 results', 'Why did Rangers pass?'",
-                    label_visibility="collapsed",
-                )
-                c_btn1, c_btn2 = st.columns([1, 5])
-                with c_btn1:
-                    submitted = st.form_submit_button("Ask AI Analyst")
-                with c_btn2:
-                    clear_clicked = st.form_submit_button("Clear Chat")
+            slate_key = f"{target_date}_{date_from}_{date_to}_{league_choice}_{len(master_df)}"
+            if st.session_state.get("qfe_last_slate_key") != slate_key:
+                st.session_state.qfe_last_slate_key = slate_key
+                st.session_state.qfe_chat_messages = [{"role": "user", "content": DEFAULT_AUDIT_PROMPT}]
+                with st.spinner("Running automatic AI slate audit..."):
+                    auto_reply = call_gemini_analyst(
+                        system_instruction,
+                        st.session_state.qfe_chat_messages,
+                        GEMINI_API_KEY,
+                    )
+                st.session_state.qfe_chat_messages.append({"role": "assistant", "content": auto_reply})
 
             if clear_clicked:
                 st.session_state.qfe_chat_messages = []
                 st.rerun()
 
+            if rerun_audit:
+                st.session_state.qfe_chat_messages = [{"role": "user", "content": DEFAULT_AUDIT_PROMPT}]
+                with st.spinner("Re-running automatic AI slate audit..."):
+                    auto_reply = call_gemini_analyst(
+                        system_instruction,
+                        st.session_state.qfe_chat_messages,
+                        GEMINI_API_KEY,
+                    )
+                st.session_state.qfe_chat_messages.append({"role": "assistant", "content": auto_reply})
+                st.rerun()
+
             if submitted and user_prompt.strip():
                 st.session_state.qfe_chat_messages.append({"role": "user", "content": user_prompt.strip()})
-                with st.chat_message("user"):
-                    st.markdown(user_prompt.strip())
-
-                contents = [
-                    {
-                        "role": "user" if m["role"] == "user" else "model",
-                        "parts": [{"text": m["content"]}],
-                    }
-                    for m in st.session_state.qfe_chat_messages
-                ]
-
-                payload = {
-                    "system_instruction": {"parts": [{"text": system_instruction}]},
-                    "contents": contents,
-                }
-
-                with st.chat_message("assistant"):
-                    with st.spinner("Analyzing slate with Quant rules..."):
-                        try:
-                            resp = requests.post(
-                                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
-                                headers={
-                                    "Content-Type": "application/json",
-                                    "x-goog-api-key": GEMINI_API_KEY,
-                                },
-                                json=payload,
-                                timeout=30,
-                            )
-                            resp.raise_for_status()
-                            data = resp.json()
-                            reply = data["candidates"][0]["content"]["parts"][0]["text"]
-                        except Exception as e:
-                            reply = f"API Error: {e}"
-                        st.markdown(reply)
-
+                with st.spinner("Analyzing slate with Quant rules..."):
+                    reply = call_gemini_analyst(
+                        system_instruction,
+                        st.session_state.qfe_chat_messages,
+                        GEMINI_API_KEY,
+                    )
                 st.session_state.qfe_chat_messages.append({"role": "assistant", "content": reply})
+
+            for msg in st.session_state.get("qfe_chat_messages", []):
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+
+        # --- 7. Daily Fixture Summary (7-Point Actionable Verdict) ---
+        st.subheader("7. Daily Fixture Summary (7-Point Verdict)")
+        total_games = len(master_df)
+        passed_count = len(passed_df)
+        watch_count = len(watchlist_df) if "watchlist_df" in locals() else 0
+        closest_row = (
+            build_closest_table(rejected_df, top_n=1, exclude_tempo_blocked=True)
+            if not rejected_df.empty
+            else pd.DataFrame()
+        )
+        closest_txt = (
+            f"{closest_row.iloc[0]['Match']} ({closest_row.iloc[0]['League']}, missed on {closest_row.iloc[0]['nearest_miss']})"
+            if not closest_row.empty else "None"
+        )
+        pair_summary = (
+            f"{pair_info['leg1']['Match']} & {pair_info['leg2']['Match']} — Joint Prob: {pair_info['joint_hit_pct']:.2f}% ({pair_status})"
+            if pair_info is not None else "No valid double — Staking locked at £0.00"
+        )
+        tier3_note = (
+            f"SC0/P1 legs in double: {pair_info['scottish_legs'] + pair_info['tier3_legs']} (cap: {MAX_BLOWOUT_LEGS_PER_DOUBLE})"
+            if pair_info is not None else "No Tier-3 exposure (slate locked)"
+        )
+        bankroll_note = (
+            f"£{daily_bankroll:.2f} split 50% Double / 50% Single Covers"
+            if (pair_info is not None and pair_status == "APPROVED" and daily_bankroll > 0)
+            else "£0.00 deployed (capital preserved)"
+        )
+
+        st.markdown(
+            f"""
+1. **Slate Size & Coverage:** {total_games} total fixture(s) scanned on **{target_date}** ({league_choice}).
+2. **Strict Gate Passes:** **{passed_count}** fixture(s) survived all quantitative filters.
+3. **Watchlist (Near-Miss Draws):** **{watch_count}** low-variance draw candidate(s) flagged separately from strict doubles.
+4. **Closest Rejected Fixture:** {closest_txt}.
+5. **Recommended Double:** {pair_summary}.
+6. **Blowout & Tier-3 Risk Check:** {tier3_note}. Verify late injuries/lineups on BBC Sport, Sky Sports, FBref, and Understat before kickoff.
+7. **Capital & Staking Directive:** {bankroll_note}.
+            """
+        )
 
 st.markdown("---")
 st.markdown(
