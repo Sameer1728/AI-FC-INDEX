@@ -96,6 +96,7 @@ def load_fixtures_api(target_date: str, active_divs: dict) -> pd.DataFrame:
         return pd.DataFrame(rows)
     except Exception as e:
         st.warning(f"API fixtures error: {e}")
+        st.warning(f"API error: {r.status_code if 'r' in locals() else ''} {e}")
         return pd.DataFrame()
 
 def dixon_coles(h_xg: float, a_xg: float) -> dict:
