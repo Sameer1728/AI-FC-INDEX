@@ -1,4 +1,5 @@
 import io
+import itertools
 import os
 import re
 from datetime import datetime, timedelta
@@ -38,22 +39,33 @@ EXPANDED_DIVS = {
     "E1": "EFL Championship (England)",
 }
 
-# Variable 1: Structured / low-tempo division whitelist
+# League Tempo Scope
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
 
-# Rolling windows & thresholds
+# Rolling windows & quantitative thresholds
 ROLLING_WINDOW = 10
 CONV_WINDOW = 3
 MIN_SHOTS_FOR_CONV = 15
-MAX_AWAY_XG_SHARE = 0.40       # away_xg_share <= 0.40
-MAX_CONVERSION = 0.22          # shot_conversion <= 0.22
-MIN_DOMINANCE_DIFF = 0.90      # xg_diff >= +0.90
-MAX_LOW_VAR_XG = 1.90          # combined_xg <= 1.90
-MAX_HOME_XGA = 1.00            # home_xga <= 1.00
+MAX_AWAY_XG_SHARE = 0.40       # Hard cap: <= 40% (Home xG share >= 60%)
+MIN_HOME_XG_SHARE = 0.60       # Index A requirement
+MAX_CONVERSION = 0.22          # Hard cap: <= 22% on >= 15 shots
+MIN_DOMINANCE_DIFF = 0.90      # Index A: xg_diff >= +0.90
+MAX_LOW_VAR_XG = 1.90          # Index B: combined_xg <= 1.90
+MAX_HOME_XGA = 1.00            # Index B: home_xga <= 1.00
 MIN_TOP2_DENSITY = 25.0        # Dixon-Coles Top-2 >= 25.0%
+MIN_JOINT_DOUBLE_PCT = 7.0     # (Top2_1/100) * (Top2_2/100) * 100 >= 7.0%
 RHO = -0.11                    # Dixon-Coles correlation factor
 MIN_PAIRED_GAMES = 2           # Dual-match pairing lock
+
+# 50/50 Split-Protection Weights
+DOUBLE_COMBO_WEIGHTS = {
+    "P+P": 0.44,
+    "P+S": 0.28,
+    "S+P": 0.16,
+    "S+S": 0.12,
+}
+SINGLE_COVER_WEIGHT = 0.25     # 50% split evenly across 2 primary cover bets
 
 ODDS_COLS = ["PSH", "PSD", "PSA", "B365H", "B365D", "B365A"]
 
@@ -188,8 +200,9 @@ def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.D
             return pd.DataFrame()
         sub["League"] = sub["Div"].map(active_divs)
         sub["Date"] = sub["ParsedDate"].dt.strftime("%Y-%m-%d")
+        sub["KickOff"] = sub.get("Time", "TBD")
         sub["Status"] = sub.get("Status", "CSV_SCHEDULED")
-        return sub[["Div", "League", "Date", "ParsedDate", "HomeTeam", "AwayTeam", "Status"]]
+        return sub[["Div", "League", "Date", "KickOff", "ParsedDate", "HomeTeam", "AwayTeam", "Status"]]
     except Exception:
         return pd.DataFrame()
 
@@ -243,11 +256,14 @@ def fetch_fixtures_payload(
             div = FD_COMP_MAP.get(comp_code)
             if div not in active_divs:
                 continue
-            utc_date = (m.get("utcDate") or date_from)[:10]
+            utc_dt = m.get("utcDate") or f"{date_from}T00:00:00Z"
+            utc_date = utc_dt[:10]
+            kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
             rows.append({
                 "Div": div,
                 "League": active_divs[div],
                 "Date": utc_date,
+                "KickOff": kick_off,
                 "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
                 "HomeTeam": (m.get("homeTeam") or {}).get("name"),
                 "AwayTeam": (m.get("awayTeam") or {}).get("name"),
@@ -338,6 +354,7 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         away_xg = round(a_att * h_def * la, 3)
         combined_xg = round(home_xg + away_xg, 2)
         away_xg_share = round(away_xg / combined_xg, 3) if combined_xg > 0 else 1.0
+        home_xg_share = round(1.0 - away_xg_share, 3)
         xg_diff = round(home_xg - away_xg, 2)
         home_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= 3 else round(la, 3)
 
@@ -353,16 +370,19 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
 
         results.append({
             "Date": r["Date"],
+            "KickOff": r.get("KickOff", "TBD"),
             "league_tempo_id": div,
             "League": r["League"],
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
+            "Match": f"{r['HomeTeam']} vs {r['AwayTeam']}",
             "Status": r.get("Status", ""),
             "h_n": int(len(hh)),
             "a_n": int(len(aa)),
             "home_xg": home_xg,
             "away_xg": away_xg,
             "combined_xg": combined_xg,
+            "home_xg_share": home_xg_share,
             "away_xg_share": away_xg_share,
             "xg_diff": xg_diff,
             "home_xga": home_xga,
@@ -375,41 +395,66 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
     return pd.DataFrame(results)
 
 
-def evaluate_filters(preds_df: pd.DataFrame, tempo_block_enabled: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+def evaluate_filters(
+    preds_df: pd.DataFrame,
+    tempo_block_enabled: bool = True,
+    flagged_matches: set[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if preds_df.empty:
-        return preds_df.copy(), preds_df.copy()
+        empty = preds_df.copy()
+        return empty, empty, empty
 
+    flagged_matches = flagged_matches or set()
+    index_applied_list = []
+    status_list = []
     reasons_list = []
     passed_flags = []
-    for _, row in preds_df.iterrows():
-        reasons = []
-        div = row["league_tempo_id"]
 
+    for _, row in preds_df.iterrows():
+        div = row["league_tempo_id"]
+        reasons = []
+
+        # Hard disqualification gates
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
+        if row["Match"] in flagged_matches:
+            reasons.append("manual injury/suspension/odds flag")
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
             reasons.append(f"away threat ratio ({row['away_xg_share']:.0%} vs {MAX_AWAY_XG_SHARE:.0%} max)")
         if pd.notna(row["shot_conversion"]) and max(row["h_shots3"], row["a_shots3"]) >= MIN_SHOTS_FOR_CONV:
             if row["shot_conversion"] > MAX_CONVERSION:
                 reasons.append(f"shooting streak ({row['shot_conversion']:.0%} vs {MAX_CONVERSION:.0%} max)")
-        if row["xg_diff"] < MIN_DOMINANCE_DIFF:
-            reasons.append(f"goal-margin gap ({row['xg_diff']:+.2f} vs +{MIN_DOMINANCE_DIFF:.2f} min)")
-        if row["combined_xg"] > MAX_LOW_VAR_XG:
-            reasons.append(f"match goal volume ({row['combined_xg']:.2f} vs {MAX_LOW_VAR_XG:.2f} max)")
-        if row["home_xga"] > MAX_HOME_XGA:
-            reasons.append(f"home defense leakiness ({row['home_xga']:.2f} vs {MAX_HOME_XGA:.2f} max)")
         if row["density"] < MIN_TOP2_DENSITY:
             reasons.append(f"scoreline concentration ({row['density']:.1f}% vs {MIN_TOP2_DENSITY:.1f}% min)")
 
+        # Qualifying indexes
+        pass_index_a = (row["xg_diff"] >= MIN_DOMINANCE_DIFF) and (row["home_xg_share"] >= MIN_HOME_XG_SHARE)
+        pass_index_b = (row["combined_xg"] <= MAX_LOW_VAR_XG) and (row["home_xga"] <= MAX_HOME_XGA)
+
+        if pass_index_a and pass_index_b:
+            index_label = "Index A + B"
+        elif pass_index_a:
+            index_label = "Index A (Dominance)"
+        elif pass_index_b:
+            index_label = "Index B (Low Variance)"
+        else:
+            index_label = "None"
+            reasons.append("neither Index A nor Index B met")
+
         passed = len(reasons) == 0
         passed_flags.append(passed)
+        index_applied_list.append(index_label)
+        status_list.append("PASSED" if passed else "[NO BET — HIGH VARIANCE]")
         reasons_list.append("Passed all checks" if passed else "; ".join(reasons))
 
     annotated = preds_df.copy()
+    annotated["Index Applied"] = index_applied_list
+    annotated["Filter Status"] = status_list
     annotated["fail_reasons"] = reasons_list
-    passed_df = annotated[passed_flags].drop(columns=["fail_reasons"]).reset_index(drop=True)
+
+    passed_df = annotated[passed_flags].reset_index(drop=True)
     rejected_df = annotated[~np.array(passed_flags, dtype=bool)].reset_index(drop=True)
-    return passed_df, rejected_df
+    return annotated, passed_df, rejected_df
 
 
 def build_closest_table(
@@ -478,6 +523,70 @@ def build_closest_table(
     )
 
 
+def _kickoff_minutes(ko: str) -> float:
+    try:
+        parts = str(ko).split(":")
+        return int(parts[0]) * 60 + int(parts[1])
+    except Exception:
+        return 9999.0
+
+
+def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
+    if len(passed_df) < MIN_PAIRED_GAMES:
+        return None, f"Locked at £0.00: fewer than {MIN_PAIRED_GAMES} fixtures passed all gates."
+
+    best_pair = None
+    best_score = (-1.0, -1.0, -1.0)
+
+    for idx1, idx2 in itertools.combinations(range(len(passed_df)), 2):
+        r1, r2 = passed_df.iloc[idx1], passed_df.iloc[idx2]
+        top2_1 = float(r1["density"])
+        top2_2 = float(r2["density"])
+        joint_hit_pct = round((top2_1 / 100.0) * (top2_2 / 100.0) * 100.0, 2)
+
+        cross_league = 1.0 if r1["league_tempo_id"] != r2["league_tempo_id"] else 0.0
+        archetypes = {r1["Index Applied"], r2["Index Applied"]}
+        has_a = any("Index A" in a for a in archetypes)
+        has_b = any("Index B" in a for a in archetypes)
+        hybrid_bonus = 1.0 if (len(passed_df) >= 3 and has_a and has_b) else 0.0
+
+        prob_diff = abs(top2_1 - top2_2)
+        stagger_bonus = 0.0
+        if prob_diff <= 1.5:
+            m1, m2 = _kickoff_minutes(r1.get("KickOff", "")), _kickoff_minutes(r2.get("KickOff", ""))
+            if m1 != m2 and m1 < 9000 and m2 < 9000:
+                stagger_bonus = 0.5
+
+        ranking_key = (joint_hit_pct + stagger_bonus, cross_league + hybrid_bonus, top2_1 + top2_2)
+        if ranking_key > best_score:
+            best_score = ranking_key
+            p1, s1 = float(r1["p_prob"]) / 100.0, float(r1["s_prob"]) / 100.0
+            p2, s2 = float(r2["p_prob"]) / 100.0, float(r2["s_prob"]) / 100.0
+            combos = [
+                ("P+P", f"{r1['p_score']} & {r2['p_score']}", round(p1 * p2 * 100, 2), DOUBLE_COMBO_WEIGHTS["P+P"]),
+                ("P+S", f"{r1['p_score']} & {r2['s_score']}", round(p1 * s2 * 100, 2), DOUBLE_COMBO_WEIGHTS["P+S"]),
+                ("S+P", f"{r1['s_score']} & {r2['p_score']}", round(s1 * p2 * 100, 2), DOUBLE_COMBO_WEIGHTS["S+P"]),
+                ("S+S", f"{r1['s_score']} & {r2['s_score']}", round(s1 * s2 * 100, 2), DOUBLE_COMBO_WEIGHTS["S+S"]),
+            ]
+            best_pair = {
+                "leg1": r1,
+                "leg2": r2,
+                "joint_hit_pct": joint_hit_pct,
+                "cross_league": bool(cross_league),
+                "hybrid_balanced": bool(hybrid_bonus),
+                "combos": combos,
+            }
+
+    if best_pair is None:
+        return None, "Unable to form a valid pair."
+    if best_pair["joint_hit_pct"] < MIN_JOINT_DOUBLE_PCT:
+        return best_pair, (
+            f"Joint Double Hit Probability ({best_pair['joint_hit_pct']:.2f}%) is below the "
+            f"{MIN_JOINT_DOUBLE_PCT:.1f}% approval floor."
+        )
+    return best_pair, "APPROVED"
+
+
 st.title("Quant Football Engine")
 
 col1, col2, col3, col4, col5 = st.columns([2, 2, 2, 1.5, 1])
@@ -497,7 +606,7 @@ with col3:
     )
 with col4:
     tempo_block_enabled = st.checkbox("Tempo block (E0)", value=True)
-    daily_bankroll = st.number_input("Stake (£)", min_value=0.0, value=100.0, step=10.0)
+    daily_bankroll = st.number_input("Daily bankroll (£)", min_value=0.0, value=100.0, step=10.0)
 with col5:
     st.write("")
     if st.button("Refresh API"):
@@ -525,10 +634,6 @@ st.caption(
 if meta["error"]:
     st.warning(f"API notice: {meta['error']}")
 
-filtered_df = pd.DataFrame()
-rejected_df = pd.DataFrame()
-total_projected = 0
-
 if fixtures_df.empty:
     st.warning("No fixtures returned for this date range and league selection.")
 else:
@@ -536,27 +641,106 @@ else:
     if preds_df.empty:
         st.warning("Not enough historical rows to compute projections.")
     else:
-        total_projected = len(preds_df)
-        filtered_df, rejected_df = evaluate_filters(preds_df, tempo_block_enabled=tempo_block_enabled)
+        flagged_input = st.text_input(
+            "Optional manual flags (injuries/suspensions/odds drift, comma-separated 'Home vs Away')",
+            value="",
+        )
+        flagged_matches = {x.strip() for x in flagged_input.split(",") if x.strip()}
 
-        if len(filtered_df) >= MIN_PAIRED_GAMES:
-            per_match_stake = round(daily_bankroll / len(filtered_df), 2)
-            st.success(
-                f"Pairing Lock PASSED: {len(filtered_df)} of {total_projected} games qualified. "
-                f"Split-protection staking unlocked (£{per_match_stake:.2f} per game)."
-            )
-            filtered_df["allocated_stake_gbp"] = per_match_stake
-            st.dataframe(filtered_df, use_container_width=True)
-        elif len(filtered_df) == 1:
-            st.warning(
-                f"Pairing Lock (£0.00): 1 of {total_projected} games passed, "
-                f"but at least {MIN_PAIRED_GAMES} independent qualifiers are required."
-            )
-            filtered_df["allocated_stake_gbp"] = 0.0
-            st.dataframe(filtered_df, use_container_width=True)
+        master_df, passed_df, rejected_df = evaluate_filters(
+            preds_df,
+            tempo_block_enabled=tempo_block_enabled,
+            flagged_matches=flagged_matches,
+        )
+
+        # 1. MASTER QUANTITATIVE FILTER TABLE
+        st.subheader("1. Master Quantitative Filter Table")
+        master_view = master_df.copy()
+        master_view["Primary / Secondary"] = master_view["p_score"] + " / " + master_view["s_score"]
+        master_view["Away xG Share"] = (master_view["away_xg_share"] * 100).round(1).astype(str) + "%"
+        master_view["Top-2 %"] = master_view["density"].round(2).astype(str) + "%"
+        master_cols = [
+            "Match",
+            "League",
+            "KickOff",
+            "Index Applied",
+            "combined_xg",
+            "Away xG Share",
+            "xg_diff",
+            "Primary / Secondary",
+            "Top-2 %",
+            "Filter Status",
+        ]
+        master_view = master_view[master_cols].rename(columns={
+            "KickOff": "Kick-off",
+            "combined_xg": "Combined xG",
+            "xg_diff": "xG Diff",
+        })
+        st.dataframe(master_view, use_container_width=True)
+
+        # 2. OPTIMAL DOUBLE PAIRING & JOINT PROBABILITY MATRIX
+        st.subheader("2. Optimal Double Pairing & Joint Probability Matrix")
+        pair_info, pair_status = select_optimal_double(passed_df)
+
+        if pair_info is None:
+            st.warning(f"{pair_status} — Staking locked at £0.00.")
         else:
-            st.warning(f"0 of {total_projected} projected games passed active gates. Staking locked at £0.00.")
+            leg1, leg2 = pair_info["leg1"], pair_info["leg2"]
+            matrix_rows = [
+                {
+                    "Combo": code,
+                    "Scorelines": scores,
+                    "Joint Poisson Prob (%)": prob,
+                    "Allocation Weight": f"{int(weight * 100)}%",
+                }
+                for code, scores, prob, weight in pair_info["combos"]
+            ]
+            total_combo_hit = round(sum(c[2] for c in pair_info["combos"]), 2)
 
+            st.markdown(
+                f"- **Leg 1:** {leg1['Match']} ({leg1['league_tempo_id']}, {leg1['KickOff']}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
+                f"- **Leg 2:** {leg2['Match']} ({leg2['league_tempo_id']}, {leg2['KickOff']}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
+                f"- **Joint Double Hit Probability:** {pair_info['joint_hit_pct']:.2f}% (4-combo sum: {total_combo_hit:.2f}%) — **Status:** {pair_status}\n"
+                f"- **Independence / Balance:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
+                f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'}"
+            )
+            st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
+
+            # 3. 50/50 SPLIT-PROTECTION STAKING PLAN
+            st.subheader("3. 50/50 Split-Protection Staking Plan")
+            if daily_bankroll <= 0:
+                st.info("What is your daily bankroll size? Enter a positive bankroll above to compute unit allocations.")
+            elif pair_status != "APPROVED":
+                st.warning(f"Staking locked at £0.00 ({pair_status}).")
+            else:
+                double_pool = daily_bankroll * 0.50
+                cover_pool = daily_bankroll * 0.50
+                stake_rows = [
+                    {
+                        "Leg / Bet": f"Double {code} ({scores})",
+                        "Pool": "50% Double",
+                        "Share of Bankroll": f"{int(weight * 50)}%",
+                        "Stake (£)": round(double_pool * weight, 2),
+                    }
+                    for code, scores, _, weight in pair_info["combos"]
+                ]
+                stake_rows.extend([
+                    {
+                        "Leg / Bet": f"Single Cover — {leg1['Match']} ({leg1['p_score']})",
+                        "Pool": "50% Cover",
+                        "Share of Bankroll": "25%",
+                        "Stake (£)": round(cover_pool * 0.50, 2),
+                    },
+                    {
+                        "Leg / Bet": f"Single Cover — {leg2['Match']} ({leg2['p_score']})",
+                        "Pool": "50% Cover",
+                        "Share of Bankroll": "25%",
+                        "Stake (£)": round(cover_pool * 0.50, 2),
+                    },
+                ])
+                st.dataframe(pd.DataFrame(stake_rows), use_container_width=True)
+
+        # Closest Near-Misses & Diagnostics
         if not rejected_df.empty:
             st.subheader("Closest Near-Misses")
             c_col1, c_col2 = st.columns([2, 1])
@@ -583,15 +767,9 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **Data Sources & 8-Variable Methodology**
-    - **Live Sources:** Historical results and rolling shot counts (`FTHG`, `FTAG`, `HS`, `AS`, plus `PSH`/`PSD`/`PSA` or `B365H`/`B365D`/`B365A` implied probabilities when present) are pulled from `football-data.co.uk` season `{SEASON_CODE}` CSVs. Fixtures come from `football-data.org` v4 with automatic fallback to local `{LOCAL_FIXTURES_CSV}` if present.
-    - **1. `league_tempo_id`:** Division code checked against `{', '.join(sorted(TEMPO_WHITELIST))}` (with `{', '.join(sorted(BLOCKED_TEMPO_DIVS))}` blocked when Tempo block is enabled).
-    - **2. `home_xg` & 3. `away_xg`:** Rolling `{ROLLING_WINDOW}`-game venue-specific attack/defense ratios multiplied by league home/away baselines.
-    - **4. `combined_xg` (`<= {MAX_LOW_VAR_XG:.2f}`):** `home_xg + away_xg`.
-    - **5. `away_xg_share` (`<= {MAX_AWAY_XG_SHARE:.2f}`):** `away_xg / combined_xg`.
-    - **6. `xg_diff` (`>= +{MIN_DOMINANCE_DIFF:.2f}`):** `home_xg - away_xg`.
-    - **7. `home_xga` (`<= {MAX_HOME_XGA:.2f}`):** Rolling `{ROLLING_WINDOW}`-game home goals conceded average.
-    - **8. `shot_conversion` (`<= {MAX_CONVERSION:.2f}` with `>= {MIN_SHOTS_FOR_CONV}` shots):** Rolling `{CONV_WINDOW}`-game goals-to-shots ratio.
-    - **Dixon-Coles & Pairing Lock:** 6×6 grid (`ρ = {RHO}`), Top-2 density `>= {MIN_TOP2_DENSITY:.1f}%`, and `>= {MIN_PAIRED_GAMES}` qualifiers on the same matchday before unlocking stakes.
+    **Data Sources & Methodology Notes**
+    - **Sources:** Historical CSVs (`FTHG`, `FTAG`, `HS`, `AS`, plus Pinnacle/Bet365 implied probabilities when available) from `football-data.co.uk` season `{SEASON_CODE}`; fixtures from `football-data.org` v4 with local `{LOCAL_FIXTURES_CSV}` fallback.
+    - **Motivation Index Factor (MIF):** No live standings/table-pressure feed is wired automatically; use the manual flag box above to reject dead rubbers, injuries, suspensions, or erratic odds drift.
+    - **Gates:** Tempo whitelist `{', '.join(sorted(TEMPO_WHITELIST))}`, `away_xg_share <= {MAX_AWAY_XG_SHARE:.0%}`, 3-game conversion `<= {MAX_CONVERSION:.0%}` (on `>= {MIN_SHOTS_FOR_CONV}` shots), Dixon-Coles Top-2 `>= {MIN_TOP2_DENSITY:.1f}%` (`ρ = {RHO}`), and at least one of **Index A** (`xg_diff >= +{MIN_DOMINANCE_DIFF:.2f}` & home share `>= {MIN_HOME_XG_SHARE:.0%}`) or **Index B** (`combined_xg <= {MAX_LOW_VAR_XG:.2f}` & `home_xga <= {MAX_HOME_XGA:.2f}`).
     """
 )
