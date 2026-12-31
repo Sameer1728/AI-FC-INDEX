@@ -83,6 +83,10 @@ MIN_JOINT_DOUBLE_PCT = 7.0
 RHO = -0.11
 MIN_PAIRED_GAMES = 2
 
+# Soft watchlist thresholds (catches balanced draws / low-variance games)
+WATCHLIST_MAX_COMBINED_XG = 2.20
+WATCHLIST_MIN_DENSITY = 25.0
+
 LIVE_STATUSES = {"IN_PLAY", "PAUSED", "LIVE"}
 
 DOUBLE_COMBO_WEIGHTS = {
@@ -648,11 +652,28 @@ def evaluate_filters(
             index_label = "None"
             reasons.append("neither Index A nor Index B met")
 
-        passed = len(reasons) == 0
-        passed_flags.append(passed)
-        index_applied_list.append(index_label)
-        status_list.append("PASSED" if passed else "[NO BET — HIGH VARIANCE]")
-        reasons_list.append("Passed all checks" if passed else "; ".join(reasons))
+        strict_pass = len(reasons) == 0
+        # Soft watchlist: catches balanced draws / low-variance games without polluting strict PASSED
+        watchlist_pass = (
+            not strict_pass
+            and not (tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST))
+            and row["Match"] not in regime_blocked_matches
+            and row["Match"] not in flagged_matches
+            and row["density"] >= WATCHLIST_MIN_DENSITY
+            and row["combined_xg"] <= WATCHLIST_MAX_COMBINED_XG
+        )
+
+        passed_flags.append(strict_pass)
+        index_applied_list.append(
+            index_label if strict_pass else ("Watchlist (Draw/Low-Var)" if watchlist_pass else index_label)
+        )
+        if strict_pass:
+            status_list.append("PASSED")
+        elif watchlist_pass:
+            status_list.append("WATCHLIST (NEAR-MISS)")
+        else:
+            status_list.append("[NO BET — HIGH VARIANCE]")
+        reasons_list.append("Passed all checks" if strict_pass else "; ".join(reasons))
 
     annotated = preds_df.copy()
     annotated["Index Applied"] = index_applied_list
@@ -1008,6 +1029,15 @@ else:
             st.info("No fixtures passed the active filters for this date window.")
         else:
             render_html_table(passed_df, max_height_px=260)
+
+        watchlist_df = rejected_df[rejected_df["Filter Status"] == "WATCHLIST (NEAR-MISS)"].reset_index(drop=True)
+        if not watchlist_df.empty:
+            st.subheader("1b. WATCHLIST (High-Density Near-Misses)")
+            st.caption(
+                f"Balanced draws / low-variance matches meeting Top-2 ≥ {WATCHLIST_MIN_DENSITY:.1f}% "
+                f"and Combined xG ≤ {WATCHLIST_MAX_COMBINED_XG:.2f}. Excluded from the strict double."
+            )
+            render_html_table(watchlist_df, max_height_px=240)
 
         st.subheader("2. Master Quantitative Filter Table")
         render_html_table(master_df, max_height_px=460)
