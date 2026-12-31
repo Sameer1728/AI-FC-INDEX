@@ -19,10 +19,7 @@ APININJAS_BASE_URL = "https://api.api-ninjas.com/v1"
 LOCAL_FIXTURES_CSV = "fixtures.csv"
 
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
-APININJAS_KEY = st.secrets.get(
-    "APININJAS_KEY",
-    os.getenv("APININJAS_KEY", "JX4EJEzxug0YBrGc4IxFyv1rmDHa2sk2Ra8hvXlf"),
-)
+APININJAS_KEY = st.secrets.get("APININJAS_KEY", os.getenv("APININJAS_KEY", ""))
 
 FD_COMP_MAP = {
     "PL": "E0",    # Premier League
@@ -320,15 +317,16 @@ def fetch_apininjas_fixtures(
     date_to: str,
     div_items: tuple[tuple[str, str], ...],
     api_key: str,
-) -> tuple[pd.DataFrame, list[str], str]:
+) -> tuple[pd.DataFrame, list[str], str, int | None]:
     if not api_key or not div_items:
-        return pd.DataFrame(), [], ""
+        return pd.DataFrame(), [], "", None
 
     active_divs = dict(div_items)
     headers = {"X-Api-Key": api_key}
     rows = []
     codes = []
     errors = []
+    last_status = None
 
     for div in active_divs:
         league_name = APININJAS_LEAGUE_NAMES.get(div)
@@ -341,9 +339,11 @@ def fetch_apininjas_fixtures(
                 params={"sport": "soccer", "league": league_name},
                 timeout=20,
             )
-            if r.status_code == 400:
+            last_status = r.status_code
+            if r.status_code != 200:
+                errors.append(f"{div} ({r.status_code}): {r.text[:120]}")
                 continue
-            r.raise_for_status()
+
             payload = r.json()
             games = payload if isinstance(payload, list) else payload.get("games", []) or []
 
@@ -387,7 +387,7 @@ def fetch_apininjas_fixtures(
         except Exception as e:
             errors.append(f"{div}: {e}")
 
-    return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:3])
+    return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:3]), last_status
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -461,7 +461,11 @@ def fetch_fixtures_payload(
 
     missing_for_ninjas = tuple(sorted((d, active_divs[d]) for d in active_divs if d not in fd_present_divs))
     if ninjas_key and missing_for_ninjas:
-        an_df, an_codes, an_err = fetch_apininjas_fixtures(date_from, date_to, missing_for_ninjas, ninjas_key)
+        an_df, an_codes, an_err, an_status = fetch_apininjas_fixtures(
+            date_from, date_to, missing_for_ninjas, ninjas_key
+        )
+        if meta["status"] is None and an_status is not None:
+            meta["status"] = an_status
         if not an_df.empty:
             frames.append(an_df)
             sources.append("api-ninjas")
@@ -1035,7 +1039,7 @@ else:
                 f"Scottish Legs = {pair_info['scottish_legs']} | Tier-3 (P1) Legs = {pair_info['tier3_legs']} | "
                 f"Prob Override Used = {'Yes' if pair_info['override_used'] else 'No'}"
             )
-            st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(matrix_rows), width="stretch")
 
             st.subheader("4. 50/50 Split-Protection Staking Plan")
             if daily_bankroll <= 0:
@@ -1068,7 +1072,7 @@ else:
                         "Stake (£)": round(cover_pool * 0.50, 2),
                     },
                 ])
-                st.dataframe(pd.DataFrame(stake_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(stake_rows), width="stretch")
 
         if not rejected_df.empty:
             st.subheader("Closest Near-Misses")
@@ -1082,7 +1086,7 @@ else:
             if closest_df.empty:
                 st.caption("No non-blocked rejected games in this window.")
             else:
-                st.dataframe(closest_df, use_container_width=True)
+                st.dataframe(closest_df, width="stretch")
                 for _, r in closest_df.iterrows():
                     score_display = r.get("Primary / Secondary") or f"{r.get('p_score', '?')} / {r.get('s_score', '?')}"
                     st.markdown(
@@ -1092,7 +1096,7 @@ else:
                     )
 
             if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
-                st.dataframe(rejected_df, use_container_width=True)
+                st.dataframe(rejected_df, width="stretch")
 
 st.markdown("---")
 st.markdown(
