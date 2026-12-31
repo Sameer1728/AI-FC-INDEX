@@ -13,6 +13,108 @@ from scipy.stats import poisson
 
 st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
+# Clean modern dark-slate background & glass-card styling
+st.markdown(
+    """
+    <style>
+      .stApp {
+        background: radial-gradient(circle at 12% 8%, #16243b 0%, #0d1526 45%, #090e1a 100%);
+        color: #e6ecf5;
+      }
+      [data-testid="stHeader"] {
+        background: rgba(9, 14, 26, 0.72);
+        backdrop-filter: blur(10px);
+      }
+      h1, h2, h3, label, .stMarkdown, .stCaption, [data-testid="stMetricLabel"] {
+        color: #e6ecf5 !important;
+      }
+      div[data-testid="stMetric"] {
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 12px;
+        padding: 12px 16px;
+      }
+      .qfe-table-wrap {
+        overflow: auto;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.78);
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      }
+      table.qfe-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.875rem;
+        color: #e2e8f0;
+      }
+      table.qfe-table thead tr {
+        position: sticky;
+        top: 0;
+        background: #131f37;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+        text-align: left;
+        z-index: 2;
+      }
+      table.qfe-table th {
+        padding: 0.6rem 0.75rem;
+        font-weight: 600;
+        color: #93c5fd;
+        white-space: nowrap;
+        letter-spacing: 0.02em;
+      }
+      table.qfe-table td {
+        padding: 0.55rem 0.75rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+        white-space: nowrap;
+      }
+      table.qfe-table tbody tr:hover {
+        background: rgba(56, 189, 248, 0.07);
+      }
+      .badge-pass {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        background: rgba(34, 197, 94, 0.16);
+        color: #86efac;
+        border: 1px solid rgba(34, 197, 94, 0.35);
+      }
+      .badge-watch {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        background: rgba(245, 158, 11, 0.16);
+        color: #fcd34d;
+        border: 1px solid rgba(245, 158, 11, 0.35);
+      }
+      .badge-nobet {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        background: rgba(244, 63, 94, 0.14);
+        color: #fda4af;
+        border: 1px solid rgba(244, 63, 94, 0.32);
+      }
+      .league-pill {
+        display: inline-block;
+        padding: 2px 7px;
+        border-radius: 6px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        background: rgba(96, 165, 250, 0.14);
+        color: #bfdbfe;
+        border: 1px solid rgba(96, 165, 250, 0.28);
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 SEASON_CODE = "2627"
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
 APININJAS_BASE_URL = "https://api.api-ninjas.com/v1"
@@ -41,6 +143,17 @@ APININJAS_LEAGUE_NAMES = {
     "P1": "primeiraliga",
 }
 
+LEAGUE_SHORT = {
+    "E0": "EPL",
+    "E1": "EFL",
+    "SP1": "LIGA",
+    "SP2": "SEG",
+    "I1": "SA",
+    "I2": "SB",
+    "SC0": "SC0",
+    "P1": "P1",
+}
+
 TIER1_DIVS = {
     "SP1": "Spanish La Liga",
     "I1": "Italian Serie A",
@@ -56,13 +169,6 @@ SCOTTISH_DIVS = {
 }
 TIER3_DIVS = {
     "P1": "Portuguese Primeira Liga",
-}
-
-LEAGUE_TIERS = {
-    **{k: "Tier-1 (Core)" for k in TIER1_DIVS},
-    **{k: "Tier-2 (Expanded)" for k in TIER2_DIVS},
-    **{k: "Tier-SC (Scottish)" for k in SCOTTISH_DIVS},
-    **{k: "Tier-3 (Restricted)" for k in TIER3_DIVS},
 }
 
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
@@ -185,9 +291,9 @@ def format_kickoff_split_html(date_str: str, kickoff_str: str) -> str:
     ko_part = str(kickoff_str or "TBD").strip() or "TBD"
     return (
         "<div style='display:flex;justify-content:space-between;gap:12px;"
-        "min-width:105px;font-variant-numeric:tabular-nums;'>"
+        "min-width:100px;font-variant-numeric:tabular-nums;'>"
         f"<span>{html.escape(date_part)}</span>"
-        f"<span>{html.escape(ko_part)}</span>"
+        f"<span style='color:#94a3b8;'>{html.escape(ko_part)}</span>"
         "</div>"
     )
 
@@ -279,7 +385,7 @@ def load_all_history(div_items: tuple[tuple[str, str], ...]) -> pd.DataFrame:
             df = fetch_csv(f"{BASE_URL}/{code}.csv")
             df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"]).copy()
             df["Div"] = code
-            df["League"] = name
+            df["League"] = LEAGUE_SHORT.get(code, code)
             df["ParsedDate"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
             df["HomeNorm"] = df["HomeTeam"].map(normalize_team_name)
             df["AwayNorm"] = df["AwayTeam"].map(normalize_team_name)
@@ -308,7 +414,7 @@ def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.D
         sub = df[mask].copy()
         if sub.empty:
             return pd.DataFrame()
-        sub["League"] = sub["Div"].map(active_divs)
+        sub["League"] = sub["Div"].map(lambda c: LEAGUE_SHORT.get(c, c))
         sub["Date"] = sub["ParsedDate"].dt.strftime("%Y-%m-%d")
         sub["KickOff"] = sub.get("Time", "TBD")
         sub["Status"] = sub.get("Status", "CSV_SCHEDULED")
@@ -397,7 +503,7 @@ def fetch_apininjas_fixtures(
 
                     rows.append({
                         "Div": div,
-                        "League": active_divs[div],
+                        "League": LEAGUE_SHORT.get(div, div),
                         "Date": match_date,
                         "KickOff": kick_off,
                         "ParsedDate": pd.to_datetime(match_date, errors="coerce"),
@@ -464,7 +570,7 @@ def fetch_fixtures_payload(
                 status = m.get("status")
                 fd_rows.append({
                     "Div": div,
-                    "League": active_divs[div],
+                    "League": LEAGUE_SHORT.get(div, div),
                     "Date": utc_date,
                     "KickOff": kick_off,
                     "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
@@ -605,8 +711,7 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
             "Date": r["Date"],
             "KickOff": r.get("KickOff", "TBD"),
             "league_tempo_id": div,
-            "Tier": LEAGUE_TIERS.get(div, "Unknown"),
-            "League": r["League"],
+            "League": LEAGUE_SHORT.get(div, div),
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
             "Match": f"{r['HomeTeam']} vs {r['AwayTeam']}",
@@ -773,18 +878,18 @@ def build_closest_table(
     )
 
     cols = [
+        "Match",
         "Kick-off",
-        "Tier",
-        "league_tempo_id",
-        "HomeTeam",
-        "AwayTeam",
         "Primary / Secondary",
+        "League",
+        "density",
         "nearest_miss",
         "fail_reasons",
     ]
     ordered = [c for c in cols if c in df.columns]
     return (
         df.sort_values(["fail_count", "miss_score"], ascending=[True, True])[ordered]
+        .rename(columns={"density": "Top-2 %"})
         .head(top_n)
         .reset_index(drop=True)
     )
@@ -889,7 +994,6 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
         lambda r: format_kickoff_split_html(r.get("Date", ""), r.get("KickOff", "")),
         axis=1,
     )
-    view["Sample (H/A)"] = view.apply(lambda r: f"{int(r['h_n'])}/{int(r['a_n'])}", axis=1)
     view["Primary / Secondary"] = view.apply(
         lambda r: format_score_with_result(
             r.get("p_score", "?"),
@@ -899,22 +1003,25 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
         ),
         axis=1,
     )
-    view["Away xG Share"] = (view["away_xg_share"] * 100).round(1).astype(str) + "%"
+    view["League"] = view["league_tempo_id"].map(lambda c: LEAGUE_SHORT.get(c, c))
     view["Top-2 %"] = view["density"].round(2).astype(str) + "%"
+    view["Away xG Share"] = (view["away_xg_share"] * 100).round(1).astype(str) + "%"
+    view["Sample (H/A)"] = view.apply(lambda r: f"{int(r['h_n'])}/{int(r['a_n'])}", axis=1)
 
+    # Exact requested column order:
+    # 1. Match, 2. Kick-off, 3. Primary / Secondary, 4. League, 5. Top-2 %, then by importance
     cols = [
         "Match",
-        "Tier",
-        "League",
         "Kick-off",
-        "Sample (H/A)",
-        "Index Applied",
+        "Primary / Secondary",
+        "League",
+        "Top-2 %",
+        "Filter Status",
         "combined_xg",
         "Away xG Share",
         "xg_diff",
-        "Primary / Secondary",
-        "Top-2 %",
-        "Filter Status",
+        "Index Applied",
+        "Sample (H/A)",
     ]
     view = view[cols].rename(columns={
         "combined_xg": "Combined xG",
@@ -929,32 +1036,42 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
             val = row[col]
             if col == "Kick-off":
                 cells.append(f"<td>{val}</td>")
-            elif col in {"Sample (H/A)", "Combined xG", "xG Diff", "Away xG Share", "Top-2 %"}:
-                cells.append(f"<td style='text-align:right;font-variant-numeric:tabular-nums;'>{html.escape(str(val))}</td>")
+            elif col == "League":
+                cells.append(f"<td><span class='league-pill'>{html.escape(str(val))}</span></td>")
+            elif col == "Filter Status":
+                s_val = str(val)
+                if s_val == "PASSED":
+                    cls = "badge-pass"
+                elif "WATCHLIST" in s_val:
+                    cls = "badge-watch"
+                else:
+                    cls = "badge-nobet"
+                cells.append(f"<td><span class='{cls}'>{html.escape(s_val)}</span></td>")
+            elif col == "Match":
+                cells.append(f"<td style='font-weight:600;color:#f8fafc;'>{html.escape(str(val))}</td>")
+            elif col == "Primary / Secondary":
+                cells.append(f"<td style='font-weight:600;color:#e0f2fe;'>{html.escape(str(val))}</td>")
+            elif col in {"Top-2 %", "Combined xG", "xG Diff", "Away xG Share", "Sample (H/A)"}:
+                extra = "font-weight:700;color:#7dd3fc;" if col == "Top-2 %" else ""
+                cells.append(
+                    f"<td style='text-align:right;font-variant-numeric:tabular-nums;{extra}'>"
+                    f"{html.escape(str(val))}</td>"
+                )
             else:
                 cells.append(f"<td>{html.escape(str(val))}</td>")
         body_rows.append("<tr>" + "".join(cells) + "</tr>")
 
     table_html = f"""
-    <div style="max-height:{max_height_px}px;overflow:auto;border:1px solid rgba(49,51,63,0.2);border-radius:0.5rem;">
-      <table style="width:100%;border-collapse:collapse;font-size:0.875rem;">
+    <div class="qfe-table-wrap" style="max-height:{max_height_px}px;">
+      <table class="qfe-table">
         <thead>
-          <tr style="position:sticky;top:0;background:#f8f9fb;border-bottom:1px solid rgba(49,51,63,0.2);text-align:left;">
-            {headers}
-          </tr>
+          <tr>{headers}</tr>
         </thead>
         <tbody>
           {"".join(body_rows)}
         </tbody>
       </table>
     </div>
-    <style>
-      table th, table td {{
-        padding: 0.45rem 0.65rem;
-        border-bottom: 1px solid rgba(49,51,63,0.1);
-        white-space: nowrap;
-      }}
-    </style>
     """
     st.markdown(table_html, unsafe_allow_html=True)
 
@@ -983,7 +1100,7 @@ with col3:
         format_func=lambda d: "Exact date" if d == 0 else f"±{d} day(s)",
     )
 with col4:
-    tempo_block_enabled = st.checkbox("Tempo block (E0)", value=True)
+    tempo_block_enabled = st.checkbox("Tempo block (EPL)", value=True)
     require_min_sample = st.checkbox(f"Require ≥{MIN_TEAM_SAMPLE} home/away games", value=True)
     allow_prob_override = st.checkbox("Allow >1 P1/SC0 on high joint prob", value=True)
     min_joint_pct = st.number_input("Min joint double %", min_value=1.0, max_value=50.0, value=MIN_JOINT_DOUBLE_PCT, step=0.5)
@@ -1080,10 +1197,10 @@ else:
                 f"Balanced draws / low-variance matches meeting Top-2 ≥ {WATCHLIST_MIN_DENSITY:.1f}% "
                 f"and Combined xG ≤ {WATCHLIST_MAX_COMBINED_XG:.2f}. Excluded from the strict double."
             )
-            render_html_table(watchlist_df, max_height_px=240)
+            render_html_table(watchlist_df, max_height_px=260)
 
         st.subheader("2. Master Quantitative Filter Table")
-        render_html_table(master_df, max_height_px=460)
+        render_html_table(master_df, max_height_px=480)
 
         st.subheader("3. Optimal Double Pairing & Joint Probability Matrix")
         pair_info, pair_status = select_optimal_double(
@@ -1092,7 +1209,6 @@ else:
             allow_prob_override=allow_prob_override,
         )
 
-        # Daily Slate Log Row
         if pair_info is None:
             log_row = [{
                 "Date": target_date,
@@ -1129,12 +1245,12 @@ else:
             total_combo_hit = round(sum(c[2] for c in pair_info["combos"]), 2)
 
             st.markdown(
-                f"- **Leg 1:** {leg1['Match']} ({leg1['Tier']} · {leg1['league_tempo_id']}, {format_kickoff_with_date(leg1['Date'], leg1['KickOff'])}{leg1_score_note}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
-                f"- **Leg 2:** {leg2['Match']} ({leg2['Tier']} · {leg2['league_tempo_id']}, {format_kickoff_with_date(leg2['Date'], leg2['KickOff'])}{leg2_score_note}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
+                f"- **Leg 1:** {leg1['Match']} ({LEAGUE_SHORT.get(leg1['league_tempo_id'], leg1['league_tempo_id'])}, {format_kickoff_with_date(leg1['Date'], leg1['KickOff'])}{leg1_score_note}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
+                f"- **Leg 2:** {leg2['Match']} ({LEAGUE_SHORT.get(leg2['league_tempo_id'], leg2['league_tempo_id'])}, {format_kickoff_with_date(leg2['Date'], leg2['KickOff'])}{leg2_score_note}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
                 f"- **Joint Double Hit Probability:** {pair_info['joint_hit_pct']:.2f}% (4-combo sum: {total_combo_hit:.2f}%) — **Status:** {pair_status}\n"
                 f"- **Independence / Overrides:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
                 f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'} | "
-                f"Scottish Legs = {pair_info['scottish_legs']} | Tier-3 (P1) Legs = {pair_info['tier3_legs']} | "
+                f"SC0 Legs = {pair_info['scottish_legs']} | P1 Legs = {pair_info['tier3_legs']} | "
                 f"Prob Override Used = {'Yes' if pair_info['override_used'] else 'No'}"
             )
             st.dataframe(pd.DataFrame(matrix_rows), width="stretch")
@@ -1179,7 +1295,7 @@ else:
             st.subheader("Closest Near-Misses")
             c_col1, c_col2 = st.columns([2, 1])
             with c_col1:
-                hide_tempo = st.checkbox("Exclude tempo-blocked leagues (E0) from Closest table", value=True)
+                hide_tempo = st.checkbox("Exclude tempo-blocked leagues (EPL) from Closest table", value=True)
             with c_col2:
                 top_n = st.slider("Rows to show", min_value=3, max_value=15, value=5)
 
@@ -1191,9 +1307,8 @@ else:
                 for _, r in closest_df.iterrows():
                     score_display = r.get("Primary / Secondary") or f"{r.get('p_score', '?')} / {r.get('s_score', '?')}"
                     st.markdown(
-                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['Tier']} · {r['league_tempo_id']} · "
-                        f"{r.get('Kick-off', '')}, {score_display}): closest to {r['nearest_miss']}; "
-                        f"missed on {r['fail_reasons']}."
+                        f"- **{r['Match']}** ({r['League']} · {r.get('Kick-off', '')}, {score_display}): "
+                        f"closest to {r['nearest_miss']}; missed on {r['fail_reasons']}."
                     )
 
             if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
@@ -1202,12 +1317,10 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **League Tier Rules & Live Score Display**
-    - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
-    - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
-    - **Tier-SC (Scottish):** `SC0` & **Tier-3 (Restricted):** `P1` — capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
+    **League Short Codes & Rules**
+    - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
+    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
     - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
 )
-
