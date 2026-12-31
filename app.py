@@ -135,3 +135,37 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         comb = round(h_xg + a_xg, 2)
         a_share = round(a_xg / comb, 3) if comb > 0 else 1.0
         diff = round(h_xg - a_xg, 2)
+        dc = dixon_coles(h_xg, a_xg)
+        results.append({
+            "Div": div,
+            "League": r["League"],
+            "HomeTeam": r["HomeTeam"],
+            "AwayTeam": r["AwayTeam"],
+            "h_xg": h_xg,
+            "a_xg": a_xg,
+            "comb": comb,
+            "a_share": a_share,
+            "diff": diff,
+            "h_xga": h_xga,
+            **dc,
+        })
+    return pd.DataFrame(results)
+
+
+st.title("Quant Football Engine")
+
+league_choice = st.radio("League set", ["Tier 1", "Expanded"], horizontal=True)
+active_divs = TIER1_DIVS if league_choice == "Tier 1" else {**TIER1_DIVS, **EXPANDED_DIVS}
+target_date = st.date_input("Match date", value=datetime.today()).strftime("%Y-%m-%d")
+
+hist_df = load_all_history(active_divs)
+fixtures_df = load_fixtures_api(target_date, active_divs)
+
+if fixtures_df.empty:
+    st.warning("No fixtures returned for this date and league selection.")
+else:
+    preds_df = run_pipeline(fixtures_df, hist_df, target_date)
+    if preds_df.empty:
+        st.warning("Not enough historical rows to compute projections.")
+    else:
+        st.dataframe(preds_df, use_container_width=True)
