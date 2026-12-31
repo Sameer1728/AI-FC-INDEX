@@ -78,7 +78,7 @@ def load_fixtures_api(target_date: str, active_divs: dict) -> pd.DataFrame:
         r = requests.get(url, headers=headers, params=params, timeout=20)
         r.raise_for_status()
         matches = r.json().get("matches", [])
-
+        print(f"RAW_MATCHES={len(matches)} CODES={[(m.get('competition') or {}).get('code') for m in matches]}")
         rows = []
         for m in matches:
             comp_code = (m.get("competition") or {}).get("code")
