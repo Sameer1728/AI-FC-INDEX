@@ -1,17 +1,19 @@
 import io
 import os
-import requests
-import pandas as pd
+from datetime import datetime, timedelta
+
 import numpy as np
+import pandas as pd
+import requests
 import streamlit as st
 from scipy.stats import poisson
-from datetime import datetime
 
 st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
 SEASON_CODE = "2627"
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
+
 FD_COMP_MAP = {
     "PL": "E0",    # Premier League
     "PD": "SP1",   # La Liga
@@ -42,16 +44,18 @@ MAX_CONVERSION = 0.22
 MIN_TOP2_DENSITY = 25.0
 RHO = -0.11
 
+
 def fetch_csv(url: str) -> pd.DataFrame:
     headers = {"User-Agent": "Mozilla/5.0"}
     r = requests.get(url, headers=headers, timeout=20)
     r.raise_for_status()
     return pd.read_csv(io.StringIO(r.text), encoding="latin1")
 
-@st.cache_data(ttl=3600)
-def load_all_history(active_divs: dict) -> pd.DataFrame:
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_all_history(div_items: tuple[tuple[str, str], ...]) -> pd.DataFrame:
     frames = []
-    for code, name in active_divs.items():
+    for code, name in div_items:
         try:
             df = fetch_csv(f"{BASE_URL}/{code}.csv")
             df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"]).copy()
@@ -64,54 +68,93 @@ def load_all_history(active_divs: dict) -> pd.DataFrame:
             frames.append(df)
         except Exception:
             continue
-    return pd.concat(frames, ignore_index=True).sort_values("ParsedDate") if frames else pd.DataFrame()
-
-@st.cache_data(ttl=1800)
-def load_fixtures_api(target_date: str, active_divs: dict) -> pd.DataFrame:
-    if not FOOTBALL_DATA_TOKEN:
-        st.info("Set FOOTBALL_DATA_TOKEN in your environment to load fixtures via API.")
+    if not frames:
         return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True).sort_values("ParsedDate")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_fixtures_payload(
+    date_from: str,
+    date_to: str,
+    div_items: tuple[tuple[str, str], ...],
+    token: str,
+) -> tuple[pd.DataFrame, dict]:
+    active_divs = dict(div_items)
+    meta = {
+        "status": None,
+        "raw_count": 0,
+        "mapped_count": 0,
+        "codes": [],
+        "error": "",
+    }
+    if not token:
+        meta["error"] = "Missing FOOTBALL_DATA_TOKEN in Streamlit secrets or environment."
+        return pd.DataFrame(), meta
+
     try:
         url = "https://api.football-data.org/v4/matches"
-        headers = {"X-Auth-Token": FOOTBALL_DATA_TOKEN}
-        params = {"dateFrom": target_date, "dateTo": target_date}
+        headers = {"X-Auth-Token": token}
+        params = {"dateFrom": date_from, "dateTo": date_to}
         r = requests.get(url, headers=headers, params=params, timeout=20)
+        meta["status"] = r.status_code
         r.raise_for_status()
-        matches = r.json().get("matches", [])
-        print(f"RAW_MATCHES={len(matches)} CODES={[(m.get('competition') or {}).get('code') for m in matches]}")
+
+        payload = r.json()
+        matches = payload.get("matches", []) or []
+        meta["raw_count"] = len(matches)
+        meta["codes"] = sorted({(m.get("competition") or {}).get("code") for m in matches if (m.get("competition") or {}).get("code")})
+
         rows = []
         for m in matches:
             comp_code = (m.get("competition") or {}).get("code")
             div = FD_COMP_MAP.get(comp_code)
             if div not in active_divs:
                 continue
+            utc_date = (m.get("utcDate") or date_from)[:10]
             rows.append({
                 "Div": div,
                 "League": active_divs[div],
-                "Date": target_date,
-                "ParsedDate": pd.to_datetime(target_date),
+                "Date": utc_date,
+                "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
                 "HomeTeam": (m.get("homeTeam") or {}).get("name"),
                 "AwayTeam": (m.get("awayTeam") or {}).get("name"),
+                "Status": m.get("status"),
             })
-        return pd.DataFrame(rows)
+        meta["mapped_count"] = len(rows)
+        return pd.DataFrame(rows), meta
     except Exception as e:
-        st.warning(f"API fixtures error: {e}")
-        st.warning(f"API error: {r.status_code if 'r' in locals() else ''} {e}")
-        return pd.DataFrame()
+        meta["error"] = str(e)
+        return pd.DataFrame(), meta
+
 
 def dixon_coles(h_xg: float, a_xg: float) -> dict:
     goals = np.arange(0, 6)
     mat = np.outer(poisson.pmf(goals, h_xg), poisson.pmf(goals, a_xg))
-    tau = {(0,0): 1-(h_xg*a_xg*RHO), (1,0): 1+(a_xg*RHO), (0,1): 1+(h_xg*RHO), (1,1): 1-RHO}
+    tau = {
+        (0, 0): 1 - (h_xg * a_xg * RHO),
+        (1, 0): 1 + (a_xg * RHO),
+        (0, 1): 1 + (h_xg * RHO),
+        (1, 1): 1 - RHO,
+    }
     for (i, j), mult in tau.items():
         mat[i, j] = max(0.0, mat[i, j] * mult)
-    mat /= mat.sum()
-    ranked = sorted([(f"{h}-{a}", float(mat[h, a])) for h in goals for a in goals], key=lambda x: x[1], reverse=True)
+    total = mat.sum()
+    if total > 0:
+        mat /= total
+    ranked = sorted(
+        [(f"{h}-{a}", float(mat[h, a])) for h in goals for a in goals],
+        key=lambda x: x[1],
+        reverse=True,
+    )
     return {
-        "p_score": ranked[0][0], "p_prob": round(ranked[0][1]*100, 2),
-        "s_score": ranked[1][0], "s_prob": round(ranked[1][1]*100, 2),
-        "density": round((ranked[0][1]+ranked[1][1])*100, 2)
+        "p_score": ranked[0][0],
+        "p_prob": round(ranked[0][1] * 100, 2),
+        "s_score": ranked[1][0],
+        "s_prob": round(ranked[1][1] * 100, 2),
+        "density": round((ranked[0][1] + ranked[1][1]) * 100, 2),
     }
+
 
 def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: str) -> pd.DataFrame:
     if fixtures_df.empty or hist_df.empty:
@@ -124,24 +167,28 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
     for _, r in fixtures_df.iterrows():
         div = r["Div"]
         lg = hist[hist["Div"] == div]
-        lh, la = base.get(div, {}).get("lh", 1.4), base.get(div, {}).get("la", 1.1)
+        lh = base.get(div, {}).get("lh", 1.4)
+        la = base.get(div, {}).get("la", 1.1)
         hh = lg[lg["HomeTeam"] == r["HomeTeam"]].tail(10)
         aa = lg[lg["AwayTeam"] == r["AwayTeam"]].tail(10)
-        h_att = (hh["FTHG"].mean()/lh) if len(hh) >= 3 else 1.0
-        a_def = (aa["FTHG"].mean()/lh) if len(aa) >= 3 else 1.0
-        a_att = (aa["FTAG"].mean()/la) if len(aa) >= 3 else 1.0
-        h_def = (hh["FTAG"].mean()/la) if len(hh) >= 3 else 1.0
-        h_xg, a_xg = round(h_att*a_def*lh, 3), round(a_att*h_def*la, 3)
+        h_att = (hh["FTHG"].mean() / lh) if len(hh) >= 3 else 1.0
+        a_def = (aa["FTHG"].mean() / lh) if len(aa) >= 3 else 1.0
+        a_att = (aa["FTAG"].mean() / la) if len(aa) >= 3 else 1.0
+        h_def = (hh["FTAG"].mean() / la) if len(hh) >= 3 else 1.0
+        h_xg = round(h_att * a_def * lh, 3)
+        a_xg = round(a_att * h_def * la, 3)
         h_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= 3 else round(la, 3)
         comb = round(h_xg + a_xg, 2)
         a_share = round(a_xg / comb, 3) if comb > 0 else 1.0
         diff = round(h_xg - a_xg, 2)
         dc = dixon_coles(h_xg, a_xg)
         results.append({
+            "Date": r["Date"],
             "Div": div,
             "League": r["League"],
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
+            "Status": r.get("Status", ""),
             "h_xg": h_xg,
             "a_xg": a_xg,
             "comb": comb,
@@ -155,15 +202,40 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
 
 st.title("Quant Football Engine")
 
-league_choice = st.radio("League set", ["Tier 1", "Expanded"], horizontal=True)
-active_divs = TIER1_DIVS if league_choice == "Tier 1" else {**TIER1_DIVS, **EXPANDED_DIVS}
-target_date = st.date_input("Match date", value=datetime.today()).strftime("%Y-%m-%d")
+col1, col2, col3, col4 = st.columns([2, 2, 2, 1])
+with col1:
+    league_choice = st.radio("League set", ["Tier 1", "Expanded"], horizontal=True)
+with col2:
+    picked_date = st.date_input("Match date", value=datetime.today())
+with col3:
+    window_days = st.selectbox("Date window", [0, 1, 3], format_func=lambda d: "Exact date" if d == 0 else f"±{d} day(s)")
+with col4:
+    st.write("")
+    if st.button("Refresh API"):
+        fetch_fixtures_payload.clear()
+        load_all_history.clear()
+        st.rerun()
 
-hist_df = load_all_history(active_divs)
-fixtures_df = load_fixtures_api(target_date, active_divs)
-st.caption(f"Debug: token_set={bool(FOOTBALL_DATA_TOKEN)} date={target_date} divs={list(active_divs.keys())} rows={len(fixtures_df)}")
+active_divs = TIER1_DIVS if league_choice == "Tier 1" else {**TIER1_DIVS, **EXPANDED_DIVS}
+div_items = tuple(sorted(active_divs.items()))
+
+target_date = picked_date.strftime("%Y-%m-%d")
+date_from = (picked_date - timedelta(days=window_days)).strftime("%Y-%m-%d")
+date_to = (picked_date + timedelta(days=window_days)).strftime("%Y-%m-%d")
+
+hist_df = load_all_history(div_items)
+fixtures_df, meta = fetch_fixtures_payload(date_from, date_to, div_items, FOOTBALL_DATA_TOKEN)
+
+st.caption(
+    f"Debug: token_set={bool(FOOTBALL_DATA_TOKEN)} range={date_from}..{date_to} "
+    f"status={meta['status']} raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
+)
+
+if meta["error"]:
+    st.warning(f"API error: {meta['error']}")
+
 if fixtures_df.empty:
-    st.warning("No fixtures returned for this date and league selection.")
+    st.warning("No fixtures returned for this date range and league selection.")
 else:
     preds_df = run_pipeline(fixtures_df, hist_df, target_date)
     if preds_df.empty:
