@@ -564,8 +564,6 @@ def select_optimal_double(
         sc_count = int(r1["league_tempo_id"] in SCOTTISH_DIVS) + int(r2["league_tempo_id"] in SCOTTISH_DIVS)
         t3_count = int(r1["league_tempo_id"] in TIER3_DIVS) + int(r2["league_tempo_id"] in TIER3_DIVS)
 
-        # Default cap: max 1 Scottish leg and max 1 Tier-3 (P1) leg.
-        # Override: if allow_prob_override is True and joint_hit_pct >= min_joint_pct, allow 2 Scottish/same-tier legs.
         prob_qualified = joint_hit_pct >= min_joint_pct
         if t3_count > MAX_TIER3_PER_DOUBLE and not (allow_prob_override and prob_qualified):
             restricted_pairs += 1
@@ -707,8 +705,37 @@ else:
             flagged_matches=flagged_matches,
         )
 
-        # 1. MASTER QUANTITATIVE FILTER TABLE
-        st.subheader("1. Master Quantitative Filter Table")
+        # 1. PASSED FC
+        st.subheader("1. PASSED FC")
+        if passed_df.empty:
+            st.info("No fixtures passed the active filters for this date window.")
+        else:
+            passed_view = passed_df.copy()
+            passed_view["Primary / Secondary"] = passed_view["p_score"] + " / " + passed_view["s_score"]
+            passed_view["Away xG Share"] = (passed_view["away_xg_share"] * 100).round(1).astype(str) + "%"
+            passed_view["Top-2 %"] = passed_view["density"].round(2).astype(str) + "%"
+            passed_cols = [
+                "Match",
+                "Tier",
+                "League",
+                "KickOff",
+                "Index Applied",
+                "combined_xg",
+                "Away xG Share",
+                "xg_diff",
+                "Primary / Secondary",
+                "Top-2 %",
+                "Filter Status",
+            ]
+            passed_view = passed_view[passed_cols].rename(columns={
+                "KickOff": "Kick-off",
+                "combined_xg": "Combined xG",
+                "xg_diff": "xG Diff",
+            })
+            st.dataframe(passed_view, use_container_width=True)
+
+        # 2. MASTER QUANTITATIVE FILTER TABLE
+        st.subheader("2. Master Quantitative Filter Table")
         master_view = master_df.copy()
         master_view["Primary / Secondary"] = master_view["p_score"] + " / " + master_view["s_score"]
         master_view["Away xG Share"] = (master_view["away_xg_share"] * 100).round(1).astype(str) + "%"
@@ -733,8 +760,8 @@ else:
         })
         st.dataframe(master_view, use_container_width=True)
 
-        # 2. OPTIMAL DOUBLE PAIRING & JOINT PROBABILITY MATRIX
-        st.subheader("2. Optimal Double Pairing & Joint Probability Matrix")
+        # 3. OPTIMAL DOUBLE PAIRING & JOINT PROBABILITY MATRIX
+        st.subheader("3. Optimal Double Pairing & Joint Probability Matrix")
         pair_info, pair_status = select_optimal_double(
             passed_df,
             min_joint_pct=min_joint_pct,
@@ -767,8 +794,8 @@ else:
             )
             st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
 
-            # 3. 50/50 SPLIT-PROTECTION STAKING PLAN
-            st.subheader("3. 50/50 Split-Protection Staking Plan")
+            # 4. 50/50 SPLIT-PROTECTION STAKING PLAN
+            st.subheader("4. 50/50 Split-Protection Staking Plan")
             if daily_bankroll <= 0:
                 st.info("What is your daily bankroll size? Enter a positive bankroll above to compute unit allocations.")
             elif pair_status != "APPROVED":
