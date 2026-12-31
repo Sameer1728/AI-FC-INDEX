@@ -67,8 +67,7 @@ LEAGUE_TIERS = {
 
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
-MAX_TIER3_PER_DOUBLE = 1
-MAX_SCOTTISH_PER_DOUBLE_DEFAULT = 1
+MAX_BLOWOUT_LEGS_PER_DOUBLE = 1  # Combined P1 + SC0 cap
 
 ROLLING_WINDOW = 10
 CONV_WINDOW = 3
@@ -608,12 +607,14 @@ def evaluate_filters(
     preds_df: pd.DataFrame,
     tempo_block_enabled: bool = True,
     flagged_matches: set[str] | None = None,
+    regime_blocked_matches: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if preds_df.empty:
         empty = preds_df.copy()
         return empty, empty, empty
 
     flagged_matches = flagged_matches or set()
+    regime_blocked_matches = regime_blocked_matches or set()
     index_applied_list, status_list, reasons_list, passed_flags = [], [], [], []
 
     for _, row in preds_df.iterrows():
@@ -622,6 +623,8 @@ def evaluate_filters(
 
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
+        if row["Match"] in regime_blocked_matches:
+            reasons.append("structural regime blacklist (final/play-off/dead rubber)")
         if row["Match"] in flagged_matches:
             reasons.append("manual injury/suspension/odds flag")
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
@@ -754,7 +757,7 @@ def select_optimal_double(
         return None, f"Locked at £0.00: fewer than {MIN_PAIRED_GAMES} fixtures passed all gates."
 
     best_pair = None
-    best_score = (-1.0, -1.0, -1.0)
+    best_score = (-1.0, -1.0, -1.0, -1.0)
     restricted_pairs = 0
 
     for idx1, idx2 in itertools.combinations(range(len(passed_df)), 2):
@@ -765,20 +768,20 @@ def select_optimal_double(
 
         sc_count = int(r1["league_tempo_id"] in SCOTTISH_DIVS) + int(r2["league_tempo_id"] in SCOTTISH_DIVS)
         t3_count = int(r1["league_tempo_id"] in TIER3_DIVS) + int(r2["league_tempo_id"] in TIER3_DIVS)
+        blowout_count = sc_count + t3_count
 
         prob_qualified = joint_hit_pct >= min_joint_pct
-        if t3_count > MAX_TIER3_PER_DOUBLE and not (allow_prob_override and prob_qualified):
-            restricted_pairs += 1
-            continue
-        if sc_count > MAX_SCOTTISH_PER_DOUBLE_DEFAULT and not (allow_prob_override and prob_qualified):
+        if blowout_count > MAX_BLOWOUT_LEGS_PER_DOUBLE and not (allow_prob_override and prob_qualified):
             restricted_pairs += 1
             continue
 
         cross_league = 1.0 if r1["league_tempo_id"] != r2["league_tempo_id"] else 0.0
-        archetypes = {r1["Index Applied"], r2["Index Applied"]}
-        has_a = any("Index A" in a for a in archetypes)
-        has_b = any("Index B" in a for a in archetypes)
-        hybrid_bonus = 1.0 if (len(passed_df) >= 3 and has_a and has_b) else 0.0
+        a1, a2 = r1["Index Applied"], r2["Index Applied"]
+        is_hybrid = (
+            ("Index A" in a1 and "Index B" in a2)
+            or ("Index B" in a1 and "Index A" in a2)
+        )
+        hybrid_flag = 1.0 if is_hybrid else 0.0
 
         prob_diff = abs(top2_1 - top2_2)
         stagger_bonus = 0.5 if (
@@ -788,8 +791,8 @@ def select_optimal_double(
             and _kickoff_minutes(r2.get("KickOff", "")) < 9000
         ) else 0.0
 
-        override_used = (sc_count > MAX_SCOTTISH_PER_DOUBLE_DEFAULT or t3_count > MAX_TIER3_PER_DOUBLE) and prob_qualified
-        ranking_key = (joint_hit_pct + stagger_bonus, cross_league + hybrid_bonus, top2_1 + top2_2)
+        override_used = (blowout_count > MAX_BLOWOUT_LEGS_PER_DOUBLE) and prob_qualified
+        ranking_key = (hybrid_flag, cross_league, joint_hit_pct + stagger_bonus, top2_1 + top2_2)
         if ranking_key > best_score:
             best_score = ranking_key
             p1, s1 = float(r1["p_prob"]) / 100.0, float(r1["s_prob"]) / 100.0
@@ -805,7 +808,7 @@ def select_optimal_double(
                 "leg2": r2,
                 "joint_hit_pct": joint_hit_pct,
                 "cross_league": bool(cross_league),
-                "hybrid_balanced": bool(hybrid_bonus),
+                "hybrid_balanced": bool(hybrid_flag),
                 "scottish_legs": sc_count,
                 "tier3_legs": t3_count,
                 "override_used": override_used,
@@ -815,8 +818,8 @@ def select_optimal_double(
     if best_pair is None:
         if restricted_pairs > 0:
             return None, (
-                f"Locked at £0.00: pairs exceeded Scottish/Tier-3 caps and did not meet "
-                f"the {min_joint_pct:.1f}% joint-probability override."
+                f"Locked at £0.00: pairs exceeded the combined P1/SC0 cap (max {MAX_BLOWOUT_LEGS_PER_DOUBLE}) "
+                f"and did not meet the {min_joint_pct:.1f}% joint-probability override."
             )
         return None, "Unable to form a valid pair."
     if best_pair["joint_hit_pct"] < min_joint_pct:
@@ -929,7 +932,7 @@ with col3:
     )
 with col4:
     tempo_block_enabled = st.checkbox("Tempo block (E0)", value=True)
-    allow_prob_override = st.checkbox("Allow 2x SC0 / same-league on high joint prob", value=True)
+    allow_prob_override = st.checkbox("Allow >1 P1/SC0 on high joint prob", value=True)
     min_joint_pct = st.number_input("Min joint double %", min_value=1.0, max_value=50.0, value=MIN_JOINT_DOUBLE_PCT, step=0.5)
     daily_bankroll = st.number_input("Daily bankroll (£)", min_value=0.0, value=100.0, step=10.0)
 with col5:
@@ -987,10 +990,17 @@ else:
         )
         flagged_matches = {x.strip() for x in flagged_input.split(",") if x.strip()}
 
+        regime_blocked_input = st.text_input(
+            "Structural regime blacklist (neutral finals / 1st-leg play-offs / MD 37-38 dead rubbers, comma-separated 'Home vs Away')",
+            value="",
+        )
+        regime_blocked_matches = {x.strip() for x in regime_blocked_input.split(",") if x.strip()}
+
         master_df, passed_df, rejected_df = evaluate_filters(
             preds_df,
             tempo_block_enabled=tempo_block_enabled,
             flagged_matches=flagged_matches,
+            regime_blocked_matches=regime_blocked_matches,
         )
 
         st.subheader("1. PASSED FC")
@@ -1100,8 +1110,7 @@ st.markdown(
     **League Tier Rules & Live Score Display**
     - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
     - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
-    - **Tier-SC (Scottish):** `SC0` — defaults to max {MAX_SCOTTISH_PER_DOUBLE_DEFAULT} leg per double unless joint probability clears the override threshold.
-    - **Tier-3 (Restricted):** `P1` — capped at max {MAX_TIER3_PER_DOUBLE} leg per double unless joint probability clears the override threshold.
+    - **Tier-SC (Scottish):** `SC0` & **Tier-3 (Restricted):** `P1` — capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
 )
