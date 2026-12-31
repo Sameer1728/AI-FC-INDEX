@@ -1535,4 +1535,89 @@ Qualifying Classifications:
 - PASSED — Index A (Asymmetric Dominance): Home xG - Away xG >= +0.90, Home controls >= 60% of total xG, and (if Tier-3) Combined xG <= 3.00. Target scores: 2-0, 3-0, 3-1.
 - PASSED — Index B (Ultra-Low Variance): Combined xG <= 1.90, Home rolling xGA <= 1.00, and slow-tempo low-block profile. Target scores: 1-0, 0-0, 1-1.
 - PASSED (GRACE TOLERANCE): Only granted when extreme home dominance (Away xG Share <= 25.0%, xG Diff >= +1.50, Top-2 Density >= 28.0%) misses a secondary ceiling (such as Tier-3 Combined xG <= 3.25) by <= 0.25.
-- WATCH
+- WATCHLIST (NEAR-MISS): Balanced, low-tempo draw candidates (Combined xG <= 2.20, Away xG Share 35%-60%, Top-2 Density >= 25.0%) tracked separately for single-match draw research—never included in strict doubles.
+
+5. OPTIMAL DOUBLE-MATCH PAIRING & 50/50 SPLIT-PROTECTION
+- Dual-Match Lock: At least TWO independent fixtures must achieve PASSED status on the same matchday to unlock a Daily Double. Otherwise lock the slate at £0.00 staked.
+- Pairing Hierarchy: (1) Hybrid Archetype Priority (one Index A + one Index B), (2) Cross-League Independence, (3) Joint Coverage Floor: (Match 1 Top-2 %) x (Match 2 Top-2 %) >= 7.0% and max one Tier-3 leg per double.
+- 50/50 Split-Protection Allocation: 50% proportionally across the 4 Primary/Secondary Double combinations (44% P+P, 28% P+S, 16% S+P, 12% S+S) and 50% evenly across 2 Single-Match Primary Cover bets (25% each).
+
+6. COMMUNICATION & OUTPUT STANDARDS
+- Be objective, concise, and strictly grounded in the quantitative metrics below.
+- Always highlight both why PASSED selections are structurally insulated and what residual live-match risks (late penalties, red cards, stoppage-time transitions, or late injury news) could break the ceiling.
+
+LIVE SLATE DATA FROM QUANT FOOTBALL ENGINE (CSV):
+{slate_context}"""
+
+            if "qfe_chat_messages" not in st.session_state:
+                st.session_state.qfe_chat_messages = []
+
+            for msg in st.session_state.qfe_chat_messages:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+
+            with st.form("qfe_chat_form", clear_on_submit=True):
+                user_prompt = st.text_input(
+                    "Ask about today's slate",
+                    placeholder="e.g., 'Run the full review on today's slate', 'Compare with the 30/12 results', 'Why did Rangers pass?'",
+                    label_visibility="collapsed",
+                )
+                c_btn1, c_btn2 = st.columns([1, 5])
+                with c_btn1:
+                    submitted = st.form_submit_button("Ask AI Analyst")
+                with c_btn2:
+                    clear_clicked = st.form_submit_button("Clear Chat")
+
+            if clear_clicked:
+                st.session_state.qfe_chat_messages = []
+                st.rerun()
+
+            if submitted and user_prompt.strip():
+                st.session_state.qfe_chat_messages.append({"role": "user", "content": user_prompt.strip()})
+                with st.chat_message("user"):
+                    st.markdown(user_prompt.strip())
+
+                contents = [
+                    {
+                        "role": "user" if m["role"] == "user" else "model",
+                        "parts": [{"text": m["content"]}],
+                    }
+                    for m in st.session_state.qfe_chat_messages
+                ]
+
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": contents,
+                }
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Analyzing slate with Quant rules..."):
+                        try:
+                            resp = requests.post(
+                                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+                                json=payload,
+                                timeout=30,
+                            )
+                            resp.raise_for_status()
+                            data = resp.json()
+                            reply = data["candidates"][0]["content"]["parts"][0]["text"]
+                        except Exception as e:
+                            reply = f"API Error: {e}"
+                        st.markdown(reply)
+
+                st.session_state.qfe_chat_messages.append({"role": "assistant", "content": reply})
+
+st.markdown("---")
+st.markdown(
+    f"""
+    **League Short Codes & Rules**
+    - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
+    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double (and Combined xG ≤ {MAX_TIER3_COMBINED_XG:.2f}, or ≤ {MAX_TIER3_COMBINED_XG + TIER3_XG_GRACE_BUFFER:.2f} with the small-exception buffer enabled) unless joint probability clears the override threshold.
+    - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
+    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary` (`✅` = Primary hit, `✔︎` = Secondary hit); live games display `🔴 X-Y` (or `HT`).
+    """
+)
+st.markdown(
+    "<div class='qfe-footer'>Quant Football Engine &middot; Made by <strong>Sameer</strong></div>",
+    unsafe_allow_html=True,
+)
