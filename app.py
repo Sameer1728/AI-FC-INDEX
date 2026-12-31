@@ -204,17 +204,33 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
     return pd.DataFrame(results)
 
 
-def apply_defined_filters(preds_df: pd.DataFrame) -> pd.DataFrame:
+def evaluate_filters(preds_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     if preds_df.empty:
-        return preds_df
-    mask = (
-        (preds_df["a_share"] <= MAX_AWAY_XG_SHARE)
-        & (preds_df["diff"] >= MIN_DOMINANCE_DIFF)
-        & (preds_df["comb"] <= MAX_LOW_VAR_XG)
-        & (preds_df["h_xga"] <= MAX_HOME_XGA)
-        & (preds_df["density"] >= MIN_TOP2_DENSITY)
-    )
-    return preds_df[mask].reset_index(drop=True)
+        return preds_df.copy(), preds_df.copy()
+
+    reasons_list = []
+    passed_flags = []
+    for _, row in preds_df.iterrows():
+        reasons = []
+        if row["a_share"] > MAX_AWAY_XG_SHARE:
+            reasons.append(f"a_share>{MAX_AWAY_XG_SHARE:.2f} ({row['a_share']:.3f})")
+        if row["diff"] < MIN_DOMINANCE_DIFF:
+            reasons.append(f"diff<{MIN_DOMINANCE_DIFF:.2f} ({row['diff']:.2f})")
+        if row["comb"] > MAX_LOW_VAR_XG:
+            reasons.append(f"comb>{MAX_LOW_VAR_XG:.2f} ({row['comb']:.2f})")
+        if row["h_xga"] > MAX_HOME_XGA:
+            reasons.append(f"h_xga>{MAX_HOME_XGA:.2f} ({row['h_xga']:.3f})")
+        if row["density"] < MIN_TOP2_DENSITY:
+            reasons.append(f"density<{MIN_TOP2_DENSITY:.1f} ({row['density']:.2f})")
+        passed = len(reasons) == 0
+        passed_flags.append(passed)
+        reasons_list.append("PASS" if passed else ", ".join(reasons))
+
+    annotated = preds_df.copy()
+    annotated["fail_reasons"] = reasons_list
+    passed_df = annotated[passed_flags].drop(columns=["fail_reasons"]).reset_index(drop=True)
+    rejected_df = annotated[~np.array(passed_flags, dtype=bool)].reset_index(drop=True)
+    return passed_df, rejected_df
 
 
 st.title("Quant Football Engine")
@@ -252,6 +268,7 @@ if meta["error"]:
     st.warning(f"API error: {meta['error']}")
 
 filtered_df = pd.DataFrame()
+rejected_df = pd.DataFrame()
 total_projected = 0
 
 if fixtures_df.empty:
@@ -262,12 +279,16 @@ else:
         st.warning("Not enough historical rows to compute projections.")
     else:
         total_projected = len(preds_df)
-        filtered_df = apply_defined_filters(preds_df)
+        filtered_df, rejected_df = evaluate_filters(preds_df)
         if filtered_df.empty:
             st.warning(f"0 of {total_projected} projected games passed all active filter rules.")
+            if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_empty"):
+                st.dataframe(rejected_df, use_container_width=True)
         else:
             st.caption(f"Showing {len(filtered_df)} of {total_projected} projected games that passed all active filters.")
             st.dataframe(filtered_df, use_container_width=True)
+            if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_nonempty"):
+                st.dataframe(rejected_df, use_container_width=True)
 
 st.markdown("---")
 st.markdown(
