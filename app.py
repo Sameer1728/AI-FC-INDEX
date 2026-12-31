@@ -46,11 +46,11 @@ BLOCKED_TEMPO_DIVS = {"E0"}
 ROLLING_WINDOW = 10
 CONV_WINDOW = 3
 MIN_SHOTS_FOR_CONV = 15
-MAX_AWAY_XG_SHARE = 0.40       # Variable 5: away_xg_share <= 0.40
-MAX_CONVERSION = 0.22          # Variable 8: shot_conversion <= 0.22
-MIN_DOMINANCE_DIFF = 0.90      # Variable 6: xg_diff >= +0.90
-MAX_LOW_VAR_XG = 1.90          # Variable 4: combined_xg <= 1.90
-MAX_HOME_XGA = 1.00            # Variable 7: home_xga <= 1.00
+MAX_AWAY_XG_SHARE = 0.40       # away_xg_share <= 0.40
+MAX_CONVERSION = 0.22          # shot_conversion <= 0.22
+MIN_DOMINANCE_DIFF = 0.90      # xg_diff >= +0.90
+MAX_LOW_VAR_XG = 1.90          # combined_xg <= 1.90
+MAX_HOME_XGA = 1.00            # home_xga <= 1.00
 MIN_TOP2_DENSITY = 25.0        # Dixon-Coles Top-2 >= 25.0%
 RHO = -0.11                    # Dixon-Coles correlation factor
 MIN_PAIRED_GAMES = 2           # Dual-match pairing lock
@@ -386,24 +386,24 @@ def evaluate_filters(preds_df: pd.DataFrame, tempo_block_enabled: bool = True) -
         div = row["league_tempo_id"]
 
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
-            reasons.append(f"G1: tempo_whitelist ({div})")
+            reasons.append("league tempo cap")
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
-            reasons.append(f"G2: away_xg_share>{MAX_AWAY_XG_SHARE:.2f} ({row['away_xg_share']:.3f})")
+            reasons.append(f"away threat ratio ({row['away_xg_share']:.0%} vs {MAX_AWAY_XG_SHARE:.0%} max)")
         if pd.notna(row["shot_conversion"]) and max(row["h_shots3"], row["a_shots3"]) >= MIN_SHOTS_FOR_CONV:
             if row["shot_conversion"] > MAX_CONVERSION:
-                reasons.append(f"G3: shot_conversion>{MAX_CONVERSION:.2f} ({row['shot_conversion']:.3f})")
+                reasons.append(f"shooting streak ({row['shot_conversion']:.0%} vs {MAX_CONVERSION:.0%} max)")
         if row["xg_diff"] < MIN_DOMINANCE_DIFF:
-            reasons.append(f"G4: xg_diff<{MIN_DOMINANCE_DIFF:.2f} ({row['xg_diff']:.2f})")
+            reasons.append(f"goal-margin gap ({row['xg_diff']:+.2f} vs +{MIN_DOMINANCE_DIFF:.2f} min)")
         if row["combined_xg"] > MAX_LOW_VAR_XG:
-            reasons.append(f"G5: combined_xg>{MAX_LOW_VAR_XG:.2f} ({row['combined_xg']:.2f})")
+            reasons.append(f"match goal volume ({row['combined_xg']:.2f} vs {MAX_LOW_VAR_XG:.2f} max)")
         if row["home_xga"] > MAX_HOME_XGA:
-            reasons.append(f"G5: home_xga>{MAX_HOME_XGA:.2f} ({row['home_xga']:.3f})")
+            reasons.append(f"home defense leakiness ({row['home_xga']:.2f} vs {MAX_HOME_XGA:.2f} max)")
         if row["density"] < MIN_TOP2_DENSITY:
-            reasons.append(f"G6: density<{MIN_TOP2_DENSITY:.1f}% ({row['density']:.2f}%)")
+            reasons.append(f"scoreline concentration ({row['density']:.1f}% vs {MIN_TOP2_DENSITY:.1f}% min)")
 
         passed = len(reasons) == 0
         passed_flags.append(passed)
-        reasons_list.append("PASS" if passed else " | ".join(reasons))
+        reasons_list.append("Passed all checks" if passed else "; ".join(reasons))
 
     annotated = preds_df.copy()
     annotated["fail_reasons"] = reasons_list
@@ -426,67 +426,41 @@ def build_closest_table(
     if df.empty:
         return pd.DataFrame()
 
-    scores = []
-    counts = []
-    nearest = []
-
+    scores, counts, nearest = [], [], []
     for _, row in df.iterrows():
         misses = []
-
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
-            d = (row["away_xg_share"] - MAX_AWAY_XG_SHARE) / 0.10
-            misses.append((d, f"away_xg_share +{row['away_xg_share'] - MAX_AWAY_XG_SHARE:.3f}"))
-
+            gap = row["away_xg_share"] - MAX_AWAY_XG_SHARE
+            misses.append((gap / 0.10, f"away threat ratio off by +{gap:.2f}"))
         if pd.notna(row.get("shot_conversion")) and max(row.get("h_shots3", 0), row.get("a_shots3", 0)) >= MIN_SHOTS_FOR_CONV:
             if row["shot_conversion"] > MAX_CONVERSION:
-                d = (row["shot_conversion"] - MAX_CONVERSION) / 0.10
-                misses.append((d, f"conv +{row['shot_conversion'] - MAX_CONVERSION:.3f}"))
-
+                gap = row["shot_conversion"] - MAX_CONVERSION
+                misses.append((gap / 0.10, f"shooting streak off by +{gap:.2f}"))
         if row["xg_diff"] < MIN_DOMINANCE_DIFF:
-            d = (MIN_DOMINANCE_DIFF - row["xg_diff"]) / 0.50
-            misses.append((d, f"xg_diff -{MIN_DOMINANCE_DIFF - row['xg_diff']:.2f}"))
-
+            gap = MIN_DOMINANCE_DIFF - row["xg_diff"]
+            misses.append((gap / 0.50, f"goal-margin gap off by -{gap:.2f}"))
         if row["combined_xg"] > MAX_LOW_VAR_XG:
-            d = (row["combined_xg"] - MAX_LOW_VAR_XG) / 0.50
-            misses.append((d, f"comb_xg +{row['combined_xg'] - MAX_LOW_VAR_XG:.2f}"))
-
+            gap = row["combined_xg"] - MAX_LOW_VAR_XG
+            misses.append((gap / 0.50, f"match goal volume off by +{gap:.2f}"))
         if row["home_xga"] > MAX_HOME_XGA:
-            d = (row["home_xga"] - MAX_HOME_XGA) / 0.50
-            misses.append((d, f"home_xga +{row['home_xga'] - MAX_HOME_XGA:.3f}"))
-
+            gap = row["home_xga"] - MAX_HOME_XGA
+            misses.append((gap / 0.50, f"home defense off by +{gap:.2f}"))
         if row["density"] < MIN_TOP2_DENSITY:
-            d = (MIN_TOP2_DENSITY - row["density"]) / 10.0
-            misses.append((d, f"density -{MIN_TOP2_DENSITY - row['density']:.2f}%"))
-
+            gap = MIN_TOP2_DENSITY - row["density"]
+            misses.append((gap / 10.0, f"scoreline concentration off by -{gap:.1f}%"))
         if row["league_tempo_id"] in BLOCKED_TEMPO_DIVS:
-            misses.append((5.0, "tempo_blocked"))
+            misses.append((5.0, "league tempo cap"))
 
         counts.append(len(misses))
         scores.append(round(sum(m[0] for m in misses), 3))
         misses.sort(key=lambda x: x[0])
-        nearest.append(misses[0][1] if misses else "PASS")
+        nearest.append(misses[0][1] if misses else "Passed all checks")
 
     df["fail_count"] = counts
     df["miss_score"] = scores
     df["nearest_miss"] = nearest
 
-    cols = [
-        "Date",
-        "league_tempo_id",
-        "HomeTeam",
-        "AwayTeam",
-        "h_n",
-        "a_n",
-        "fail_count",
-        "miss_score",
-        "nearest_miss",
-        "xg_diff",
-        "away_xg_share",
-        "combined_xg",
-        "home_xga",
-        "density",
-        "fail_reasons",
-    ]
+    cols = ["Date", "league_tempo_id", "HomeTeam", "AwayTeam", "nearest_miss", "fail_reasons"]
     ordered = [c for c in cols if c in df.columns]
     return (
         df.sort_values(["fail_count", "miss_score"], ascending=[True, True])[ordered]
@@ -587,6 +561,11 @@ else:
                 st.caption("No non-blocked rejected games in this window.")
             else:
                 st.dataframe(closest_df, use_container_width=True)
+                for _, r in closest_df.iterrows():
+                    st.markdown(
+                        f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['league_tempo_id']}): "
+                        f"closest to {r['nearest_miss']}; missed on {r['fail_reasons']}."
+                    )
 
             if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
                 st.dataframe(rejected_df, use_container_width=True)
