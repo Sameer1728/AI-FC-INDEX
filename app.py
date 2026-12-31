@@ -71,6 +71,8 @@ MIN_JOINT_DOUBLE_PCT = 7.0        # (Top2_1/100) * (Top2_2/100) * 100 >= 7.0%
 RHO = -0.11                       # Dixon-Coles correlation factor
 MIN_PAIRED_GAMES = 2              # Dual-match pairing lock
 
+LIVE_STATUSES = {"IN_PLAY", "PAUSED", "LIVE"}
+
 # 50/50 Split-Protection Weights
 DOUBLE_COMBO_WEIGHTS = {
     "P+P": 0.44,
@@ -146,6 +148,37 @@ def normalize_team_name(name: str) -> str:
     return TEAM_ALIASES.get(s, s)
 
 
+def extract_actual_score(status: str, score_obj: dict | None) -> str:
+    if not isinstance(score_obj, dict):
+        return ""
+    ft = score_obj.get("fullTime") or {}
+    ht = score_obj.get("halfTime") or {}
+    h_ft, a_ft = ft.get("home"), ft.get("away")
+    h_ht, a_ht = ht.get("home"), ht.get("away")
+
+    norm_status = str(status or "").upper()
+    if norm_status == "FINISHED" and h_ft is not None and a_ft is not None:
+        return f"{int(h_ft)}-{int(a_ft)}"
+    if norm_status in LIVE_STATUSES:
+        if h_ft is not None and a_ft is not None:
+            suffix = " HT" if norm_status == "PAUSED" else ""
+            return f"{int(h_ft)}-{int(a_ft)}{suffix}"
+        if h_ht is not None and a_ht is not None:
+            return f"{int(h_ht)}-{int(a_ht)} HT"
+    return ""
+
+
+def format_score_with_result(p_score: str, s_score: str, status: str, actual_score: str) -> str:
+    base = f"{p_score} / {s_score}"
+    norm_status = str(status or "").upper()
+    if norm_status in LIVE_STATUSES:
+        live_txt = actual_score if actual_score else "LIVE"
+        return f"🔴 {live_txt}  ({base})"
+    if norm_status == "FINISHED" and actual_score:
+        return f"{base}  (FT: {actual_score})"
+    return base
+
+
 def fetch_csv(url: str) -> pd.DataFrame:
     headers = {"User-Agent": "Mozilla/5.0"}
     r = requests.get(url, headers=headers, timeout=20)
@@ -214,12 +247,21 @@ def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.D
         sub["Date"] = sub["ParsedDate"].dt.strftime("%Y-%m-%d")
         sub["KickOff"] = sub.get("Time", "TBD")
         sub["Status"] = sub.get("Status", "CSV_SCHEDULED")
-        return sub[["Div", "League", "Date", "KickOff", "ParsedDate", "HomeTeam", "AwayTeam", "Status"]]
+        if {"FTHG", "FTAG"}.issubset(sub.columns):
+            sub["ActualScore"] = sub.apply(
+                lambda r: f"{int(r['FTHG'])}-{int(r['FTAG'])}"
+                if pd.notna(r.get("FTHG")) and pd.notna(r.get("FTAG"))
+                else "",
+                axis=1,
+            )
+        else:
+            sub["ActualScore"] = ""
+        return sub[["Div", "League", "Date", "KickOff", "ParsedDate", "HomeTeam", "AwayTeam", "Status", "ActualScore"]]
     except Exception:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_fixtures_payload(
     date_from: str,
     date_to: str,
@@ -271,6 +313,8 @@ def fetch_fixtures_payload(
             utc_dt = m.get("utcDate") or f"{date_from}T00:00:00Z"
             utc_date = utc_dt[:10]
             kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
+            status = m.get("status")
+            actual_score = extract_actual_score(status, m.get("score"))
             rows.append({
                 "Div": div,
                 "League": active_divs[div],
@@ -279,7 +323,8 @@ def fetch_fixtures_payload(
                 "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
                 "HomeTeam": (m.get("homeTeam") or {}).get("name"),
                 "AwayTeam": (m.get("awayTeam") or {}).get("name"),
-                "Status": m.get("status"),
+                "Status": status,
+                "ActualScore": actual_score,
             })
         meta["mapped_count"] = len(rows)
         return pd.DataFrame(rows), meta
@@ -379,6 +424,8 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         odds_info = implied_probs_from_row(latest_home_row)
 
         dc = dixon_coles(home_xg, away_xg)
+        status = r.get("Status", "")
+        actual_score = r.get("ActualScore", "")
 
         results.append({
             "Date": r["Date"],
@@ -389,7 +436,8 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
             "HomeTeam": r["HomeTeam"],
             "AwayTeam": r["AwayTeam"],
             "Match": f"{r['HomeTeam']} vs {r['AwayTeam']}",
-            "Status": r.get("Status", ""),
+            "Status": status,
+            "ActualScore": actual_score,
             "h_n": int(len(hh)),
             "a_n": int(len(aa)),
             "home_xg": home_xg,
@@ -515,6 +563,10 @@ def build_closest_table(
     df["fail_count"] = counts
     df["miss_score"] = scores
     df["nearest_miss"] = nearest
+    df["Primary / Secondary"] = df.apply(
+        lambda r: format_score_with_result(r["p_score"], r["s_score"], r.get("Status", ""), r.get("ActualScore", "")),
+        axis=1,
+    )
 
     cols = [
         "Date",
@@ -522,8 +574,7 @@ def build_closest_table(
         "league_tempo_id",
         "HomeTeam",
         "AwayTeam",
-        "p_score",
-        "s_score",
+        "Primary / Secondary",
         "nearest_miss",
         "fail_reasons",
     ]
@@ -624,6 +675,34 @@ def select_optimal_double(
     return best_pair, "APPROVED"
 
 
+def build_display_table(df: pd.DataFrame) -> pd.DataFrame:
+    view = df.copy()
+    view["Primary / Secondary"] = view.apply(
+        lambda r: format_score_with_result(r["p_score"], r["s_score"], r.get("Status", ""), r.get("ActualScore", "")),
+        axis=1,
+    )
+    view["Away xG Share"] = (view["away_xg_share"] * 100).round(1).astype(str) + "%"
+    view["Top-2 %"] = view["density"].round(2).astype(str) + "%"
+    cols = [
+        "Match",
+        "Tier",
+        "League",
+        "KickOff",
+        "Index Applied",
+        "combined_xg",
+        "Away xG Share",
+        "xg_diff",
+        "Primary / Secondary",
+        "Top-2 %",
+        "Filter Status",
+    ]
+    return view[cols].rename(columns={
+        "KickOff": "Kick-off",
+        "combined_xg": "Combined xG",
+        "xg_diff": "xG Diff",
+    })
+
+
 st.title("Quant Football Engine")
 
 col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.6, 1])
@@ -710,55 +789,11 @@ else:
         if passed_df.empty:
             st.info("No fixtures passed the active filters for this date window.")
         else:
-            passed_view = passed_df.copy()
-            passed_view["Primary / Secondary"] = passed_view["p_score"] + " / " + passed_view["s_score"]
-            passed_view["Away xG Share"] = (passed_view["away_xg_share"] * 100).round(1).astype(str) + "%"
-            passed_view["Top-2 %"] = passed_view["density"].round(2).astype(str) + "%"
-            passed_cols = [
-                "Match",
-                "Tier",
-                "League",
-                "KickOff",
-                "Index Applied",
-                "combined_xg",
-                "Away xG Share",
-                "xg_diff",
-                "Primary / Secondary",
-                "Top-2 %",
-                "Filter Status",
-            ]
-            passed_view = passed_view[passed_cols].rename(columns={
-                "KickOff": "Kick-off",
-                "combined_xg": "Combined xG",
-                "xg_diff": "xG Diff",
-            })
-            st.dataframe(passed_view, use_container_width=True)
+            st.dataframe(build_display_table(passed_df), use_container_width=True)
 
         # 2. MASTER QUANTITATIVE FILTER TABLE
         st.subheader("2. Master Quantitative Filter Table")
-        master_view = master_df.copy()
-        master_view["Primary / Secondary"] = master_view["p_score"] + " / " + master_view["s_score"]
-        master_view["Away xG Share"] = (master_view["away_xg_share"] * 100).round(1).astype(str) + "%"
-        master_view["Top-2 %"] = master_view["density"].round(2).astype(str) + "%"
-        master_cols = [
-            "Match",
-            "Tier",
-            "League",
-            "KickOff",
-            "Index Applied",
-            "combined_xg",
-            "Away xG Share",
-            "xg_diff",
-            "Primary / Secondary",
-            "Top-2 %",
-            "Filter Status",
-        ]
-        master_view = master_view[master_cols].rename(columns={
-            "KickOff": "Kick-off",
-            "combined_xg": "Combined xG",
-            "xg_diff": "xG Diff",
-        })
-        st.dataframe(master_view, use_container_width=True)
+        st.dataframe(build_display_table(master_df), use_container_width=True)
 
         # 3. OPTIMAL DOUBLE PAIRING & JOINT PROBABILITY MATRIX
         st.subheader("3. Optimal Double Pairing & Joint Probability Matrix")
@@ -772,6 +807,8 @@ else:
             st.warning(f"{pair_status} — Staking locked at £0.00.")
         else:
             leg1, leg2 = pair_info["leg1"], pair_info["leg2"]
+            leg1_score_note = f" · FT {leg1['ActualScore']}" if leg1.get("ActualScore") else ""
+            leg2_score_note = f" · FT {leg2['ActualScore']}" if leg2.get("ActualScore") else ""
             matrix_rows = [
                 {
                     "Combo": code,
@@ -784,8 +821,8 @@ else:
             total_combo_hit = round(sum(c[2] for c in pair_info["combos"]), 2)
 
             st.markdown(
-                f"- **Leg 1:** {leg1['Match']} ({leg1['Tier']} · {leg1['league_tempo_id']}, {leg1['KickOff']}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
-                f"- **Leg 2:** {leg2['Match']} ({leg2['Tier']} · {leg2['league_tempo_id']}, {leg2['KickOff']}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
+                f"- **Leg 1:** {leg1['Match']} ({leg1['Tier']} · {leg1['league_tempo_id']}, {leg1['KickOff']}{leg1_score_note}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
+                f"- **Leg 2:** {leg2['Match']} ({leg2['Tier']} · {leg2['league_tempo_id']}, {leg2['KickOff']}{leg2_score_note}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
                 f"- **Joint Double Hit Probability:** {pair_info['joint_hit_pct']:.2f}% (4-combo sum: {total_combo_hit:.2f}%) — **Status:** {pair_status}\n"
                 f"- **Independence / Overrides:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
                 f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'} | "
@@ -843,9 +880,10 @@ else:
             else:
                 st.dataframe(closest_df, use_container_width=True)
                 for _, r in closest_df.iterrows():
+                    score_txt = f", actual {r['ActualScore']}" if r.get("ActualScore") else ""
                     st.markdown(
                         f"- **{r['HomeTeam']} vs {r['AwayTeam']}** ({r['Tier']} · {r['league_tempo_id']}, "
-                        f"primary {r['p_score']} / secondary {r['s_score']}): "
+                        f"primary {r['p_score']} / secondary {r['s_score']}{score_txt}): "
                         f"closest to {r['nearest_miss']}; missed on {r['fail_reasons']}."
                     )
 
@@ -855,10 +893,16 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **League Tier Rules**
+    **League Tier Rules & Live Score Display**
     - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
     - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
-    - **Tier-SC (Scottish):** `SC0` — own tier rule; defaults to max {MAX_SCOTTISH_PER_DOUBLE_DEFAULT} leg per double unless joint probability clears the override threshold.
+    - **Tier-SC (Scottish):** `SC0` — defaults to max {MAX_SCOTTISH_PER_DOUBLE_DEFAULT} leg per double unless joint probability clears the override threshold.
     - **Tier-3 (Restricted):** `P1` — capped at max {MAX_TIER3_PER_DOUBLE} leg per double unless joint probability clears the override threshold.
+    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
 )
+
+<ElicitationsGroup message="If live scores still look blank or stale after pasting this:">
+  <Elicitation label="Scores still blank" query="Live scores are still blank after updating app.py. What should I check?" />
+  <Elicitation label="Auto-refresh live games" query="Can you add an auto-refresh toggle so live scores update every minute?" />
+</ElicitationsGroup>
