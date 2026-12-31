@@ -26,7 +26,7 @@ FD_COMP_MAP = {
     "ELC": "E1",   # Championship
 }
 
-# 3-Tier League Hierarchy
+# League Hierarchy (Scottish Premiership split into its own tier)
 TIER1_DIVS = {
     "SP1": "Spanish La Liga",
     "I1": "Italian Serie A",
@@ -37,35 +37,39 @@ TIER2_DIVS = {
     "I2": "Italian Serie B",
     "E1": "EFL Championship",
 }
-TIER3_DIVS = {
+SCOTTISH_DIVS = {
     "SC0": "Scottish Premiership",
+}
+TIER3_DIVS = {
     "P1": "Portuguese Primeira Liga",
 }
 
 LEAGUE_TIERS = {
     **{k: "Tier-1 (Core)" for k in TIER1_DIVS},
     **{k: "Tier-2 (Expanded)" for k in TIER2_DIVS},
+    **{k: "Tier-SC (Scottish)" for k in SCOTTISH_DIVS},
     **{k: "Tier-3 (Restricted)" for k in TIER3_DIVS},
 }
 
 TEMPO_WHITELIST = {"SP1", "SP2", "I1", "I2", "SC0", "P1", "E1"}
 BLOCKED_TEMPO_DIVS = {"E0"}
-MAX_TIER3_PER_DOUBLE = 1       # SC0 & P1 capped at max 1 leg per double
+MAX_TIER3_PER_DOUBLE = 1          # P1 remains capped at 1 leg unless probability override unlocks it
+MAX_SCOTTISH_PER_DOUBLE_DEFAULT = 1
 
 # Rolling windows & quantitative thresholds
 ROLLING_WINDOW = 10
 CONV_WINDOW = 3
 MIN_SHOTS_FOR_CONV = 15
-MAX_AWAY_XG_SHARE = 0.40       # Hard cap: <= 40% (Home xG share >= 60%)
-MIN_HOME_XG_SHARE = 0.60       # Index A requirement
-MAX_CONVERSION = 0.22          # Hard cap: <= 22% on >= 15 shots
-MIN_DOMINANCE_DIFF = 0.90      # Index A: xg_diff >= +0.90
-MAX_LOW_VAR_XG = 1.90          # Index B: combined_xg <= 1.90
-MAX_HOME_XGA = 1.00            # Index B: home_xga <= 1.00
-MIN_TOP2_DENSITY = 25.0        # Dixon-Coles Top-2 >= 25.0%
-MIN_JOINT_DOUBLE_PCT = 7.0     # (Top2_1/100) * (Top2_2/100) * 100 >= 7.0%
-RHO = -0.11                    # Dixon-Coles correlation factor
-MIN_PAIRED_GAMES = 2           # Dual-match pairing lock
+MAX_AWAY_XG_SHARE = 0.40          # Hard cap: <= 40% (Home xG share >= 60%)
+MIN_HOME_XG_SHARE = 0.60          # Index A requirement
+MAX_CONVERSION = 0.22             # Hard cap: <= 22% on >= 15 shots
+MIN_DOMINANCE_DIFF = 0.90         # Index A: xg_diff >= +0.90
+MAX_LOW_VAR_XG = 1.90             # Index B: combined_xg <= 1.90
+MAX_HOME_XGA = 1.00               # Index B: home_xga <= 1.00
+MIN_TOP2_DENSITY = 25.0           # Dixon-Coles Top-2 >= 25.0%
+MIN_JOINT_DOUBLE_PCT = 7.0        # (Top2_1/100) * (Top2_2/100) * 100 >= 7.0%
+RHO = -0.11                       # Dixon-Coles correlation factor
+MIN_PAIRED_GAMES = 2              # Dual-match pairing lock
 
 # 50/50 Split-Protection Weights
 DOUBLE_COMBO_WEIGHTS = {
@@ -539,26 +543,36 @@ def _kickoff_minutes(ko: str) -> float:
         return 9999.0
 
 
-def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
+def select_optimal_double(
+    passed_df: pd.DataFrame,
+    min_joint_pct: float = MIN_JOINT_DOUBLE_PCT,
+    allow_prob_override: bool = True,
+) -> tuple[dict | None, str]:
     if len(passed_df) < MIN_PAIRED_GAMES:
         return None, f"Locked at £0.00: fewer than {MIN_PAIRED_GAMES} fixtures passed all gates."
 
     best_pair = None
     best_score = (-1.0, -1.0, -1.0)
-    tier3_blocked_pairs = 0
+    restricted_pairs = 0
 
     for idx1, idx2 in itertools.combinations(range(len(passed_df)), 2):
         r1, r2 = passed_df.iloc[idx1], passed_df.iloc[idx2]
-
-        # Tier-3 (Restricted) cap: max 1 leg from SC0 / P1 per double
-        t3_count = int(r1["league_tempo_id"] in TIER3_DIVS) + int(r2["league_tempo_id"] in TIER3_DIVS)
-        if t3_count > MAX_TIER3_PER_DOUBLE:
-            tier3_blocked_pairs += 1
-            continue
-
         top2_1 = float(r1["density"])
         top2_2 = float(r2["density"])
         joint_hit_pct = round((top2_1 / 100.0) * (top2_2 / 100.0) * 100.0, 2)
+
+        sc_count = int(r1["league_tempo_id"] in SCOTTISH_DIVS) + int(r2["league_tempo_id"] in SCOTTISH_DIVS)
+        t3_count = int(r1["league_tempo_id"] in TIER3_DIVS) + int(r2["league_tempo_id"] in TIER3_DIVS)
+
+        # Default cap: max 1 Scottish leg and max 1 Tier-3 (P1) leg.
+        # Override: if allow_prob_override is True and joint_hit_pct >= min_joint_pct, allow 2 Scottish/same-tier legs.
+        prob_qualified = joint_hit_pct >= min_joint_pct
+        if t3_count > MAX_TIER3_PER_DOUBLE and not (allow_prob_override and prob_qualified):
+            restricted_pairs += 1
+            continue
+        if sc_count > MAX_SCOTTISH_PER_DOUBLE_DEFAULT and not (allow_prob_override and prob_qualified):
+            restricted_pairs += 1
+            continue
 
         cross_league = 1.0 if r1["league_tempo_id"] != r2["league_tempo_id"] else 0.0
         archetypes = {r1["Index Applied"], r2["Index Applied"]}
@@ -573,6 +587,7 @@ def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
             if m1 != m2 and m1 < 9000 and m2 < 9000:
                 stagger_bonus = 0.5
 
+        override_used = (sc_count > MAX_SCOTTISH_PER_DOUBLE_DEFAULT or t3_count > MAX_TIER3_PER_DOUBLE) and prob_qualified
         ranking_key = (joint_hit_pct + stagger_bonus, cross_league + hybrid_bonus, top2_1 + top2_2)
         if ranking_key > best_score:
             best_score = ranking_key
@@ -590,37 +605,40 @@ def select_optimal_double(passed_df: pd.DataFrame) -> tuple[dict | None, str]:
                 "joint_hit_pct": joint_hit_pct,
                 "cross_league": bool(cross_league),
                 "hybrid_balanced": bool(hybrid_bonus),
+                "scottish_legs": sc_count,
                 "tier3_legs": t3_count,
+                "override_used": override_used,
                 "combos": combos,
             }
 
     if best_pair is None:
-        if tier3_blocked_pairs > 0:
+        if restricted_pairs > 0:
             return None, (
-                f"Locked at £0.00: passing games are all in Tier-3 (Restricted: SC0/P1), "
-                f"capped at max {MAX_TIER3_PER_DOUBLE} leg per double."
+                f"Locked at £0.00: pairs exceeded Scottish/Tier-3 caps and did not meet "
+                f"the {min_joint_pct:.1f}% joint-probability override."
             )
         return None, "Unable to form a valid pair."
-    if best_pair["joint_hit_pct"] < MIN_JOINT_DOUBLE_PCT:
+    if best_pair["joint_hit_pct"] < min_joint_pct:
         return best_pair, (
             f"Joint Double Hit Probability ({best_pair['joint_hit_pct']:.2f}%) is below the "
-            f"{MIN_JOINT_DOUBLE_PCT:.1f}% approval floor."
+            f"{min_joint_pct:.1f}% approval floor."
         )
     return best_pair, "APPROVED"
 
 
 st.title("Quant Football Engine")
 
-col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.5, 1])
+col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.6, 1])
 with col1:
     league_choice = st.radio(
         "Search Mode",
         [
-            "Tier-1 Core (3 Leagues)",
-            "Tier-1 + Tier-2 (6 Leagues)",
-            "All 3 Tiers (8 Leagues)",
+            "Tier-1 Core (3)",
+            "Tier-1 + Tier-2 (6)",
+            "Tier-1 + Tier-2 + Scottish (7)",
+            "All Tiers incl. P1 (8)",
         ],
-        index=2,
+        index=3,
         horizontal=False,
     )
 with col2:
@@ -633,6 +651,8 @@ with col3:
     )
 with col4:
     tempo_block_enabled = st.checkbox("Tempo block (E0)", value=True)
+    allow_prob_override = st.checkbox("Allow 2x SC0 / same-league on high joint prob", value=True)
+    min_joint_pct = st.number_input("Min joint double %", min_value=1.0, max_value=50.0, value=MIN_JOINT_DOUBLE_PCT, step=0.5)
     daily_bankroll = st.number_input("Daily bankroll (£)", min_value=0.0, value=100.0, step=10.0)
 with col5:
     st.write("")
@@ -643,10 +663,12 @@ with col5:
 
 if league_choice.startswith("Tier-1 Core"):
     active_divs = {**TIER1_DIVS}
-elif league_choice.startswith("Tier-1 + Tier-2"):
+elif league_choice.startswith("Tier-1 + Tier-2 (6)"):
     active_divs = {**TIER1_DIVS, **TIER2_DIVS}
+elif league_choice.startswith("Tier-1 + Tier-2 + Scottish"):
+    active_divs = {**TIER1_DIVS, **TIER2_DIVS, **SCOTTISH_DIVS}
 else:
-    active_divs = {**TIER1_DIVS, **TIER2_DIVS, **TIER3_DIVS}
+    active_divs = {**TIER1_DIVS, **TIER2_DIVS, **SCOTTISH_DIVS, **TIER3_DIVS}
 
 div_items = tuple(sorted(active_divs.items()))
 
@@ -713,7 +735,11 @@ else:
 
         # 2. OPTIMAL DOUBLE PAIRING & JOINT PROBABILITY MATRIX
         st.subheader("2. Optimal Double Pairing & Joint Probability Matrix")
-        pair_info, pair_status = select_optimal_double(passed_df)
+        pair_info, pair_status = select_optimal_double(
+            passed_df,
+            min_joint_pct=min_joint_pct,
+            allow_prob_override=allow_prob_override,
+        )
 
         if pair_info is None:
             st.warning(f"{pair_status} — Staking locked at £0.00.")
@@ -734,9 +760,10 @@ else:
                 f"- **Leg 1:** {leg1['Match']} ({leg1['Tier']} · {leg1['league_tempo_id']}, {leg1['KickOff']}, {leg1['Index Applied']}, Top-2 {leg1['density']:.2f}%)\n"
                 f"- **Leg 2:** {leg2['Match']} ({leg2['Tier']} · {leg2['league_tempo_id']}, {leg2['KickOff']}, {leg2['Index Applied']}, Top-2 {leg2['density']:.2f}%)\n"
                 f"- **Joint Double Hit Probability:** {pair_info['joint_hit_pct']:.2f}% (4-combo sum: {total_combo_hit:.2f}%) — **Status:** {pair_status}\n"
-                f"- **Independence / Risk Caps:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
+                f"- **Independence / Overrides:** Cross-league = {'Yes' if pair_info['cross_league'] else 'No'} | "
                 f"Hybrid A+B Balance = {'Yes' if pair_info['hybrid_balanced'] else 'No'} | "
-                f"Tier-3 Legs = {pair_info['tier3_legs']}/{MAX_TIER3_PER_DOUBLE}"
+                f"Scottish Legs = {pair_info['scottish_legs']} | Tier-3 (P1) Legs = {pair_info['tier3_legs']} | "
+                f"Prob Override Used = {'Yes' if pair_info['override_used'] else 'No'}"
             )
             st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
 
@@ -801,9 +828,10 @@ else:
 st.markdown("---")
 st.markdown(
     f"""
-    **3-Tier League Scope & Risk Rules**
-    - **Tier-1 (Core):** `SP1` (Spanish La Liga), `I1` (Italian Serie A), `E0` (English Premier League — auto-blocked when **Tempo block (E0)** is enabled).
-    - **Tier-2 (Expanded):** `SP2` (Spanish Segunda División), `I2` (Italian Serie B), `E1` (EFL Championship).
-    - **Tier-3 (Restricted):** `SC0` (Scottish Premiership), `P1` (Portuguese Primeira Liga) — capped at **max {MAX_TIER3_PER_DOUBLE} leg per double** due to late-goal blowout risk.
+    **League Tier Rules**
+    - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
+    - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
+    - **Tier-SC (Scottish):** `SC0` — own tier rule; defaults to max {MAX_SCOTTISH_PER_DOUBLE_DEFAULT} leg per double unless joint probability clears the override threshold.
+    - **Tier-3 (Restricted):** `P1` — capped at max {MAX_TIER3_PER_DOUBLE} leg per double unless joint probability clears the override threshold.
     """
 )
