@@ -1,3 +1,4 @@
+import html
 import io
 import itertools
 import os
@@ -13,9 +14,16 @@ from scipy.stats import poisson
 st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
 SEASON_CODE = "2627"
+APIFOOTBALL_SEASON = 2026
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
+APIFOOTBALL_BASE_URL = "https://v3.football.api-sports.io"
 LOCAL_FIXTURES_CSV = "fixtures.csv"
+
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
+APIFOOTBALL_KEY = st.secrets.get(
+    "APIFOOTBALL_KEY",
+    os.getenv("APIFOOTBALL_KEY", "1afcee09f18e6d8a24df6b34d4a2f216"),
+)
 
 FD_COMP_MAP = {
     "PL": "E0",    # Premier League
@@ -25,6 +33,18 @@ FD_COMP_MAP = {
     "PPL": "P1",   # Primeira Liga
     "ELC": "E1",   # Championship
 }
+
+APIFOOTBALL_LEAGUE_IDS = {
+    "E0": 39,      # Premier League
+    "E1": 40,      # Championship
+    "SP1": 140,    # La Liga
+    "SP2": 141,    # Segunda División
+    "I1": 135,     # Serie A
+    "I2": 136,     # Serie B
+    "SC0": 179,    # Scottish Premiership
+    "P1": 94,      # Primeira Liga
+}
+APIFOOTBALL_ID_TO_DIV = {v: k for k, v in APIFOOTBALL_LEAGUE_IDS.items()}
 
 TIER1_DIVS = {
     "SP1": "Spanish La Liga",
@@ -132,6 +152,9 @@ TEAM_ALIASES = {
     "hibernian fc": "hibernian",
     "celtic fc": "celtic",
     "rangers fc": "rangers",
+    "st mirren": "st mirren",
+    "st johnstone": "st johnstone",
+    "dundee united": "dundee utd",
 }
 
 
@@ -154,6 +177,19 @@ def format_kickoff_with_date(date_str: str, kickoff_str: str) -> str:
     if not ko_part or ko_part.upper() == "TBD":
         return f"{date_part} TBD"
     return f"{date_part} {ko_part}"
+
+
+def format_kickoff_split_html(date_str: str, kickoff_str: str) -> str:
+    parsed = pd.to_datetime(date_str, errors="coerce")
+    date_part = parsed.strftime("%d/%m") if pd.notna(parsed) else str(date_str or "")
+    ko_part = str(kickoff_str or "TBD").strip() or "TBD"
+    return (
+        "<div style='display:flex;justify-content:space-between;gap:12px;"
+        "min-width:105px;font-variant-numeric:tabular-nums;'>"
+        f"<span>{html.escape(date_part)}</span>"
+        f"<span>{html.escape(ko_part)}</span>"
+        "</div>"
+    )
 
 
 def extract_actual_score(status: str, score_obj: dict | None) -> str:
@@ -269,16 +305,104 @@ def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.D
         return pd.DataFrame()
 
 
+def _map_apifootball_status(short: str) -> str:
+    s = str(short or "").upper()
+    if s in {"FT", "AET", "PEN"}:
+        return "FINISHED"
+    if s == "HT":
+        return "PAUSED"
+    if s in {"1H", "2H", "ET", "BT", "P", "LIVE"}:
+        return "IN_PLAY"
+    return s or "SCHEDULED"
+
+
+def fetch_apifootball_fixtures(
+    date_from: str,
+    date_to: str,
+    active_divs: dict,
+    api_key: str,
+) -> tuple[pd.DataFrame, list[str], str]:
+    if not api_key:
+        return pd.DataFrame(), [], ""
+
+    headers = {"x-apisports-key": api_key}
+    rows = []
+    codes = []
+    errors = []
+
+    dates = pd.date_range(start=date_from, end=date_to, freq="D")
+    for div in active_divs:
+        league_id = APIFOOTBALL_LEAGUE_IDS.get(div)
+        if not league_id:
+            continue
+        for dt in dates:
+            date_str = dt.strftime("%Y-%m-%d")
+            try:
+                r = requests.get(
+                    f"{APIFOOTBALL_BASE_URL}/fixtures",
+                    headers=headers,
+                    params={"league": league_id, "season": APIFOOTBALL_SEASON, "date": date_str},
+                    timeout=20,
+                )
+                r.raise_for_status()
+                payload = r.json()
+                api_errors = payload.get("errors")
+                if api_errors:
+                    errors.append(f"{div}: {api_errors}")
+                    continue
+                for item in payload.get("response", []) or []:
+                    league_info = item.get("league") or {}
+                    fixture_info = item.get("fixture") or {}
+                    teams_info = item.get("teams") or {}
+                    goals_info = item.get("goals") or {}
+                    status_short = ((fixture_info.get("status") or {}).get("short")) or ""
+                    status = _map_apifootball_status(status_short)
+
+                    h_goals = goals_info.get("home")
+                    a_goals = goals_info.get("away")
+                    actual_score = ""
+                    if h_goals is not None and a_goals is not None:
+                        if status == "FINISHED":
+                            actual_score = f"{int(h_goals)}-{int(a_goals)}"
+                        elif status in LIVE_STATUSES:
+                            suffix = " HT" if status == "PAUSED" else ""
+                            actual_score = f"{int(h_goals)}-{int(a_goals)}{suffix}"
+
+                    utc_dt = fixture_info.get("date") or f"{date_str}T00:00:00+00:00"
+                    utc_date = utc_dt[:10]
+                    kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
+                    code_label = f"AF:{league_id}"
+                    if code_label not in codes:
+                        codes.append(code_label)
+
+                    rows.append({
+                        "Div": div,
+                        "League": active_divs[div],
+                        "Date": utc_date,
+                        "KickOff": kick_off,
+                        "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
+                        "HomeTeam": (teams_info.get("home") or {}).get("name"),
+                        "AwayTeam": (teams_info.get("away") or {}).get("name"),
+                        "Status": status,
+                        "ActualScore": actual_score,
+                    })
+            except Exception as e:
+                errors.append(f"{div} ({date_str}): {e}")
+
+    return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:3])
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_fixtures_payload(
     date_from: str,
     date_to: str,
     div_items: tuple[tuple[str, str], ...],
-    token: str,
+    fd_token: str,
+    af_key: str,
 ) -> tuple[pd.DataFrame, dict]:
     active_divs = dict(div_items)
     meta = {
-        "source": "api",
+        "source": "api-football",
         "status": None,
         "raw_count": 0,
         "mapped_count": 0,
@@ -287,74 +411,86 @@ def fetch_fixtures_payload(
     }
     local_df = load_local_fixtures(date_from, date_to, active_divs)
 
-    if not token:
-        if not local_df.empty:
-            meta["source"] = LOCAL_FIXTURES_CSV
-            meta["raw_count"] = len(local_df)
-            meta["mapped_count"] = len(local_df)
-            return local_df, meta
-        meta["error"] = "Missing FOOTBALL_DATA_TOKEN and no matching fixtures.csv found."
-        return pd.DataFrame(), meta
+    af_df, af_codes, af_err = fetch_apifootball_fixtures(date_from, date_to, active_divs, af_key)
+    frames = []
+    sources = []
 
-    try:
-        url = "https://api.football-data.org/v4/matches"
-        headers = {"X-Auth-Token": token}
-        params = {"dateFrom": date_from, "dateTo": date_to}
-        r = requests.get(url, headers=headers, params=params, timeout=20)
-        meta["status"] = r.status_code
-        r.raise_for_status()
+    if not af_df.empty:
+        frames.append(af_df)
+        sources.append("api-football")
+        meta["status"] = 200
+        meta["raw_count"] += len(af_df)
+        meta["codes"].extend(af_codes)
 
-        payload = r.json()
-        matches = payload.get("matches", []) or []
-        meta["raw_count"] = len(matches)
-        meta["codes"] = sorted({
-            (m.get("competition") or {}).get("code")
-            for m in matches
-            if (m.get("competition") or {}).get("code")
-        })
-
-        rows = []
-        for m in matches:
-            comp_code = (m.get("competition") or {}).get("code")
-            div = FD_COMP_MAP.get(comp_code)
-            if div not in active_divs:
-                continue
-            utc_dt = m.get("utcDate") or f"{date_from}T00:00:00Z"
-            utc_date = utc_dt[:10]
-            kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
-            status = m.get("status")
-            actual_score = extract_actual_score(status, m.get("score"))
-            rows.append({
-                "Div": div,
-                "League": active_divs[div],
-                "Date": utc_date,
-                "KickOff": kick_off,
-                "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
-                "HomeTeam": (m.get("homeTeam") or {}).get("name"),
-                "AwayTeam": (m.get("awayTeam") or {}).get("name"),
-                "Status": status,
-                "ActualScore": actual_score,
+    if fd_token:
+        try:
+            r = requests.get(
+                "https://api.football-data.org/v4/matches",
+                headers={"X-Auth-Token": fd_token},
+                params={"dateFrom": date_from, "dateTo": date_to},
+                timeout=20,
+            )
+            if meta["status"] is None:
+                meta["status"] = r.status_code
+            r.raise_for_status()
+            matches = (r.json().get("matches") or [])
+            meta["raw_count"] += len(matches)
+            fd_codes = sorted({
+                (m.get("competition") or {}).get("code")
+                for m in matches
+                if (m.get("competition") or {}).get("code")
             })
+            meta["codes"].extend(fd_codes)
 
-        api_df = pd.DataFrame(rows)
-        if not local_df.empty:
-            present_divs = set(api_df["Div"].unique()) if not api_df.empty else set()
-            missing_local = local_df[~local_df["Div"].isin(present_divs)].copy()
-            if not missing_local.empty:
-                api_df = pd.concat([api_df, missing_local], ignore_index=True)
-                meta["source"] = f"api+{LOCAL_FIXTURES_CSV}"
+            fd_rows = []
+            for m in matches:
+                div = FD_COMP_MAP.get((m.get("competition") or {}).get("code"))
+                if div not in active_divs:
+                    continue
+                utc_dt = m.get("utcDate") or f"{date_from}T00:00:00Z"
+                utc_date = utc_dt[:10]
+                kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
+                status = m.get("status")
+                fd_rows.append({
+                    "Div": div,
+                    "League": active_divs[div],
+                    "Date": utc_date,
+                    "KickOff": kick_off,
+                    "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
+                    "HomeTeam": (m.get("homeTeam") or {}).get("name"),
+                    "AwayTeam": (m.get("awayTeam") or {}).get("name"),
+                    "Status": status,
+                    "ActualScore": extract_actual_score(status, m.get("score")),
+                })
+            if fd_rows:
+                fd_df = pd.DataFrame(fd_rows)
+                existing_divs = set(af_df["Div"].unique()) if not af_df.empty else set()
+                extra_fd = fd_df[~fd_df["Div"].isin(existing_divs)].copy()
+                if not extra_fd.empty:
+                    frames.append(extra_fd)
+                    sources.append("football-data")
+        except Exception as e:
+            if not af_df.empty:
+                af_err = f"{af_err}; fd: {e}".strip("; ")
+            else:
+                meta["error"] = str(e)
 
-        meta["mapped_count"] = len(api_df)
-        return api_df, meta
-    except Exception as e:
-        if not local_df.empty:
-            meta["source"] = f"{LOCAL_FIXTURES_CSV} (fallback)"
-            meta["raw_count"] = len(local_df)
-            meta["mapped_count"] = len(local_df)
-            meta["error"] = f"API fallback: {e}"
-            return local_df, meta
-        meta["error"] = str(e)
-        return pd.DataFrame(), meta
+    merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if not local_df.empty:
+        present_divs = set(merged["Div"].unique()) if not merged.empty else set()
+        missing_local = local_df[~local_df["Div"].isin(present_divs)].copy()
+        if not missing_local.empty:
+            merged = pd.concat([merged, missing_local], ignore_index=True)
+            sources.append(LOCAL_FIXTURES_CSV)
+
+    meta["codes"] = sorted(set(meta["codes"]))
+    meta["source"] = "+".join(sources) if sources else "none"
+    meta["mapped_count"] = len(merged)
+    if af_err and merged.empty:
+        meta["error"] = af_err
+    elif af_err:
+        meta["error"] = f"Partial notice: {af_err}"
+    return merged, meta
 
 
 def recent_conversion(lg_df: pd.DataFrame, team_norm: str) -> tuple[float | None, int]:
@@ -694,20 +830,27 @@ def select_optimal_double(
     return best_pair, "APPROVED"
 
 
-def build_display_table(df: pd.DataFrame) -> pd.DataFrame:
+def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
+    if df.empty:
+        return
+
     view = df.copy()
     view["Kick-off"] = view.apply(
-        lambda r: format_kickoff_with_date(r.get("Date", ""), r.get("KickOff", "")),
+        lambda r: format_kickoff_split_html(r.get("Date", ""), r.get("KickOff", "")),
         axis=1,
     )
     view["Primary / Secondary"] = view.apply(
         lambda r: format_score_with_result(
-            r.get("p_score", "?"), r.get("s_score", "?"), r.get("Status", ""), r.get("ActualScore", "")
+            r.get("p_score", "?"),
+            r.get("s_score", "?"),
+            r.get("Status", ""),
+            r.get("ActualScore", ""),
         ),
         axis=1,
     )
     view["Away xG Share"] = (view["away_xg_share"] * 100).round(1).astype(str) + "%"
     view["Top-2 %"] = view["density"].round(2).astype(str) + "%"
+
     cols = [
         "Match",
         "Tier",
@@ -721,10 +864,47 @@ def build_display_table(df: pd.DataFrame) -> pd.DataFrame:
         "Top-2 %",
         "Filter Status",
     ]
-    return view[cols].rename(columns={
+    view = view[cols].rename(columns={
         "combined_xg": "Combined xG",
         "xg_diff": "xG Diff",
     })
+
+    headers = "".join(f"<th>{html.escape(str(c))}</th>" for c in view.columns)
+    body_rows = []
+    for _, row in view.iterrows():
+        cells = []
+        for col in view.columns:
+            val = row[col]
+            if col == "Kick-off":
+                cells.append(f"<td>{val}</td>")
+            elif col in {"Combined xG", "xG Diff", "Away xG Share", "Top-2 %"}:
+                cells.append(f"<td style='text-align:right;font-variant-numeric:tabular-nums;'>{html.escape(str(val))}</td>")
+            else:
+                cells.append(f"<td>{html.escape(str(val))}</td>")
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+
+    table_html = f"""
+    <div style="max-height:{max_height_px}px;overflow:auto;border:1px solid rgba(49,51,63,0.2);border-radius:0.5rem;">
+      <table style="width:100%;border-collapse:collapse;font-size:0.875rem;">
+        <thead>
+          <tr style="position:sticky;top:0;background:#f8f9fb;border-bottom:1px solid rgba(49,51,63,0.2);text-align:left;">
+            {headers}
+          </tr>
+        </thead>
+        <tbody>
+          {"".join(body_rows)}
+        </tbody>
+      </table>
+    </div>
+    <style>
+      table th, table td {{
+        padding: 0.45rem 0.65rem;
+        border-bottom: 1px solid rgba(49,51,63,0.1);
+        white-space: nowrap;
+      }}
+    </style>
+    """
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 st.title("Quant Football Engine")
@@ -778,12 +958,19 @@ date_from = (picked_date - timedelta(days=window_days)).strftime("%Y-%m-%d")
 date_to = (picked_date + timedelta(days=window_days)).strftime("%Y-%m-%d")
 
 hist_df = load_all_history(div_items)
-fixtures_df, meta = fetch_fixtures_payload(date_from, date_to, div_items, FOOTBALL_DATA_TOKEN)
+fixtures_df, meta = fetch_fixtures_payload(
+    date_from,
+    date_to,
+    div_items,
+    FOOTBALL_DATA_TOKEN,
+    APIFOOTBALL_KEY,
+)
 
 st.caption(
     f"Debug: mode='{league_choice}' source={meta['source']} "
-    f"token_set={bool(FOOTBALL_DATA_TOKEN)} range={date_from}..{date_to} "
-    f"status={meta['status']} raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
+    f"af_set={bool(APIFOOTBALL_KEY)} fd_set={bool(FOOTBALL_DATA_TOKEN)} "
+    f"range={date_from}..{date_to} status={meta['status']} "
+    f"raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
 )
 
 if meta["error"]:
@@ -812,10 +999,10 @@ else:
         if passed_df.empty:
             st.info("No fixtures passed the active filters for this date window.")
         else:
-            st.dataframe(build_display_table(passed_df), use_container_width=True)
+            render_html_table(passed_df, max_height_px=260)
 
         st.subheader("2. Master Quantitative Filter Table")
-        st.dataframe(build_display_table(master_df), use_container_width=True)
+        render_html_table(master_df, max_height_px=460)
 
         st.subheader("3. Optimal Double Pairing & Joint Probability Matrix")
         pair_info, pair_status = select_optimal_double(
@@ -854,7 +1041,7 @@ else:
 
             st.subheader("4. 50/50 Split-Protection Staking Plan")
             if daily_bankroll <= 0:
-                st.info("What is your daily bankroll size? Enter a positive bankroll above to compute unit allocations.")
+                st.info("Enter a positive bankroll above to compute unit allocations.")
             elif pair_status != "APPROVED":
                 st.warning(f"Staking locked at £0.00 ({pair_status}).")
             else:
@@ -908,3 +1095,15 @@ else:
 
             if st.checkbox("Show all rejected games & failing rules", key="rejected_toggle"):
                 st.dataframe(rejected_df, use_container_width=True)
+
+st.markdown("---")
+st.markdown(
+    f"""
+    **League Tier Rules & Live Score Display**
+    - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
+    - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
+    - **Tier-SC (Scottish):** `SC0` — defaults to max {MAX_SCOTTISH_PER_DOUBLE_DEFAULT} leg per double unless joint probability clears the override threshold.
+    - **Tier-3 (Restricted):** `P1` — capped at max {MAX_TIER3_PER_DOUBLE} leg per double unless joint probability clears the override threshold.
+    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
+    """
+)
