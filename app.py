@@ -1,6 +1,3 @@
-Here is the complete `app.py` with **Normal Search** (Tier-1, 3 leagues / 2 active after the `E0` tempo block) vs. **Expanded Search** (8 leagues), all **7 sequential quantitative gates** (including the 3-game shooting conversion outlier check and the dual-match pairing rule), normalized team names, and the diagnostic checkbox for rejected fixtures.
-
-```python
 import io
 import os
 import re
@@ -465,5 +462,3 @@ st.markdown(
     - **Gate 7 — Dual-Match Pairing Rule (`>= {MIN_PAIRED_GAMES}` Passed Games):** Locks split-protection staking at **£0.00** unless at least two games pass Gates 1–6.
     """
 )
-
-```
