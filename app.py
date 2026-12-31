@@ -14,15 +14,14 @@ from scipy.stats import poisson
 st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
 SEASON_CODE = "2627"
-APIFOOTBALL_SEASON = 2026
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
-APIFOOTBALL_BASE_URL = "https://v3.football.api-sports.io"
+APININJAS_BASE_URL = "https://api.api-ninjas.com/v1"
 LOCAL_FIXTURES_CSV = "fixtures.csv"
 
 FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
-APIFOOTBALL_KEY = st.secrets.get(
-    "APIFOOTBALL_KEY",
-    os.getenv("APIFOOTBALL_KEY", "1afcee09f18e6d8a24df6b34d4a2f216"),
+APININJAS_KEY = st.secrets.get(
+    "APININJAS_KEY",
+    os.getenv("APININJAS_KEY", "JX4EJEzxug0YBrGc4IxFyv1rmDHa2sk2Ra8hvXlf"),
 )
 
 FD_COMP_MAP = {
@@ -34,17 +33,16 @@ FD_COMP_MAP = {
     "ELC": "E1",   # Championship
 }
 
-APIFOOTBALL_LEAGUE_IDS = {
-    "E0": 39,      # Premier League
-    "E1": 40,      # Championship
-    "SP1": 140,    # La Liga
-    "SP2": 141,    # Segunda División
-    "I1": 135,     # Serie A
-    "I2": 136,     # Serie B
-    "SC0": 179,    # Scottish Premiership
-    "P1": 94,      # Primeira Liga
+APININJAS_LEAGUE_NAMES = {
+    "E0": "English Premier League",
+    "E1": "EFL Championship",
+    "SP1": "Spanish La Liga",
+    "SP2": "Segunda Division",
+    "I1": "Serie A",
+    "I2": "Serie B",
+    "SC0": "Scottish Premiership",
+    "P1": "Primeira Liga",
 }
-APIFOOTBALL_ID_TO_DIV = {v: k for k, v in APIFOOTBALL_LEAGUE_IDS.items()}
 
 TIER1_DIVS = {
     "SP1": "Spanish La Liga",
@@ -223,6 +221,17 @@ def format_score_with_result(p_score: str, s_score: str, status: str, actual_sco
     return base
 
 
+def _map_ninjas_status(raw_status: str) -> str:
+    s = str(raw_status or "").strip().upper()
+    if s in {"FT", "FINAL", "FINISHED", "AET", "PEN"}:
+        return "FINISHED"
+    if s in {"HT", "PAUSED"}:
+        return "PAUSED"
+    if s in {"LIVE", "IN_PLAY", "1H", "2H"}:
+        return "IN_PLAY"
+    return s or "SCHEDULED"
+
+
 def fetch_csv(url: str) -> pd.DataFrame:
     headers = {"User-Agent": "Mozilla/5.0"}
     r = requests.get(url, headers=headers, timeout=20)
@@ -305,89 +314,78 @@ def load_local_fixtures(date_from: str, date_to: str, active_divs: dict) -> pd.D
         return pd.DataFrame()
 
 
-def _map_apifootball_status(short: str) -> str:
-    s = str(short or "").upper()
-    if s in {"FT", "AET", "PEN"}:
-        return "FINISHED"
-    if s == "HT":
-        return "PAUSED"
-    if s in {"1H", "2H", "ET", "BT", "P", "LIVE"}:
-        return "IN_PLAY"
-    return s or "SCHEDULED"
-
-
-def fetch_apifootball_fixtures(
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_apininjas_fixtures(
     date_from: str,
     date_to: str,
-    active_divs: dict,
+    div_items: tuple[tuple[str, str], ...],
     api_key: str,
 ) -> tuple[pd.DataFrame, list[str], str]:
-    if not api_key:
+    if not api_key or not div_items:
         return pd.DataFrame(), [], ""
 
-    headers = {"x-apisports-key": api_key}
+    active_divs = dict(div_items)
+    headers = {"X-Api-Key": api_key}
     rows = []
     codes = []
     errors = []
 
-    dates = pd.date_range(start=date_from, end=date_to, freq="D")
     for div in active_divs:
-        league_id = APIFOOTBALL_LEAGUE_IDS.get(div)
-        if not league_id:
+        league_name = APININJAS_LEAGUE_NAMES.get(div)
+        if not league_name:
             continue
-        for dt in dates:
-            date_str = dt.strftime("%Y-%m-%d")
-            try:
-                r = requests.get(
-                    f"{APIFOOTBALL_BASE_URL}/fixtures",
-                    headers=headers,
-                    params={"league": league_id, "season": APIFOOTBALL_SEASON, "date": date_str},
-                    timeout=20,
-                )
-                r.raise_for_status()
-                payload = r.json()
-                api_errors = payload.get("errors")
-                if api_errors:
-                    errors.append(f"{div}: {api_errors}")
+        try:
+            r = requests.get(
+                f"{APININJAS_BASE_URL}/sportsgames",
+                headers=headers,
+                params={"sport": "soccer", "league": league_name},
+                timeout=20,
+            )
+            if r.status_code == 400:
+                continue
+            r.raise_for_status()
+            payload = r.json()
+            games = payload if isinstance(payload, list) else payload.get("games", []) or []
+
+            for g in games:
+                raw_date = str(g.get("date") or g.get("start_time") or "")
+                parsed = pd.to_datetime(raw_date, errors="coerce")
+                if pd.isna(parsed):
                     continue
-                for item in payload.get("response", []) or []:
-                    league_info = item.get("league") or {}
-                    fixture_info = item.get("fixture") or {}
-                    teams_info = item.get("teams") or {}
-                    goals_info = item.get("goals") or {}
-                    status_short = ((fixture_info.get("status") or {}).get("short")) or ""
-                    status = _map_apifootball_status(status_short)
+                d_str = parsed.strftime("%Y-%m-%d")
+                if not (date_from <= d_str <= date_to):
+                    continue
 
-                    h_goals = goals_info.get("home")
-                    a_goals = goals_info.get("away")
-                    actual_score = ""
-                    if h_goals is not None and a_goals is not None:
-                        if status == "FINISHED":
-                            actual_score = f"{int(h_goals)}-{int(a_goals)}"
-                        elif status in LIVE_STATUSES:
-                            suffix = " HT" if status == "PAUSED" else ""
-                            actual_score = f"{int(h_goals)}-{int(a_goals)}{suffix}"
+                kick_off = parsed.strftime("%H:%M") if "T" in raw_date or ":" in raw_date else "TBD"
+                status = _map_ninjas_status(g.get("status"))
+                home_team = g.get("home") or g.get("home_team") or (g.get("teams") or {}).get("home")
+                away_team = g.get("away") or g.get("away_team") or (g.get("teams") or {}).get("away")
 
-                    utc_dt = fixture_info.get("date") or f"{date_str}T00:00:00+00:00"
-                    utc_date = utc_dt[:10]
-                    kick_off = utc_dt[11:16] if len(utc_dt) >= 16 else "TBD"
-                    code_label = f"AF:{league_id}"
-                    if code_label not in codes:
-                        codes.append(code_label)
+                h_score = g.get("home_score")
+                a_score = g.get("away_score")
+                actual_score = ""
+                if h_score is not None and a_score is not None and str(h_score) != "" and str(a_score) != "":
+                    actual_score = f"{h_score}-{a_score}"
+                    if status == "PAUSED":
+                        actual_score += " HT"
 
-                    rows.append({
-                        "Div": div,
-                        "League": active_divs[div],
-                        "Date": utc_date,
-                        "KickOff": kick_off,
-                        "ParsedDate": pd.to_datetime(utc_date, errors="coerce"),
-                        "HomeTeam": (teams_info.get("home") or {}).get("name"),
-                        "AwayTeam": (teams_info.get("away") or {}).get("name"),
-                        "Status": status,
-                        "ActualScore": actual_score,
-                    })
-            except Exception as e:
-                errors.append(f"{div} ({date_str}): {e}")
+                code_label = f"AN:{div}"
+                if code_label not in codes:
+                    codes.append(code_label)
+
+                rows.append({
+                    "Div": div,
+                    "League": active_divs[div],
+                    "Date": d_str,
+                    "KickOff": kick_off,
+                    "ParsedDate": parsed.normalize(),
+                    "HomeTeam": home_team,
+                    "AwayTeam": away_team,
+                    "Status": status,
+                    "ActualScore": actual_score,
+                })
+        except Exception as e:
+            errors.append(f"{div}: {e}")
 
     return pd.DataFrame(rows), sorted(codes), "; ".join(errors[:3])
 
@@ -398,29 +396,21 @@ def fetch_fixtures_payload(
     date_to: str,
     div_items: tuple[tuple[str, str], ...],
     fd_token: str,
-    af_key: str,
+    ninjas_key: str,
 ) -> tuple[pd.DataFrame, dict]:
     active_divs = dict(div_items)
     meta = {
-        "source": "api-football",
+        "source": "none",
         "status": None,
         "raw_count": 0,
         "mapped_count": 0,
         "codes": [],
         "error": "",
     }
-    local_df = load_local_fixtures(date_from, date_to, active_divs)
-
-    af_df, af_codes, af_err = fetch_apifootball_fixtures(date_from, date_to, active_divs, af_key)
     frames = []
     sources = []
-
-    if not af_df.empty:
-        frames.append(af_df)
-        sources.append("api-football")
-        meta["status"] = 200
-        meta["raw_count"] += len(af_df)
-        meta["codes"].extend(af_codes)
+    fd_present_divs = set()
+    notices = []
 
     if fd_token:
         try:
@@ -430,10 +420,9 @@ def fetch_fixtures_payload(
                 params={"dateFrom": date_from, "dateTo": date_to},
                 timeout=20,
             )
-            if meta["status"] is None:
-                meta["status"] = r.status_code
+            meta["status"] = r.status_code
             r.raise_for_status()
-            matches = (r.json().get("matches") or [])
+            matches = r.json().get("matches") or []
             meta["raw_count"] += len(matches)
             fd_codes = sorted({
                 (m.get("competition") or {}).get("code")
@@ -464,32 +453,40 @@ def fetch_fixtures_payload(
                 })
             if fd_rows:
                 fd_df = pd.DataFrame(fd_rows)
-                existing_divs = set(af_df["Div"].unique()) if not af_df.empty else set()
-                extra_fd = fd_df[~fd_df["Div"].isin(existing_divs)].copy()
-                if not extra_fd.empty:
-                    frames.append(extra_fd)
-                    sources.append("football-data")
+                frames.append(fd_df)
+                sources.append("football-data")
+                fd_present_divs = set(fd_df["Div"].unique())
         except Exception as e:
-            if not af_df.empty:
-                af_err = f"{af_err}; fd: {e}".strip("; ")
-            else:
-                meta["error"] = str(e)
+            notices.append(f"football-data: {e}")
+
+    missing_for_ninjas = tuple(sorted((d, active_divs[d]) for d in active_divs if d not in fd_present_divs))
+    if ninjas_key and missing_for_ninjas:
+        an_df, an_codes, an_err = fetch_apininjas_fixtures(date_from, date_to, missing_for_ninjas, ninjas_key)
+        if not an_df.empty:
+            frames.append(an_df)
+            sources.append("api-ninjas")
+            meta["raw_count"] += len(an_df)
+            meta["codes"].extend(an_codes)
+        if an_err:
+            notices.append(f"api-ninjas: {an_err}")
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    local_df = load_local_fixtures(date_from, date_to, active_divs)
     if not local_df.empty:
         present_divs = set(merged["Div"].unique()) if not merged.empty else set()
         missing_local = local_df[~local_df["Div"].isin(present_divs)].copy()
         if not missing_local.empty:
             merged = pd.concat([merged, missing_local], ignore_index=True)
             sources.append(LOCAL_FIXTURES_CSV)
+            meta["raw_count"] += len(missing_local)
 
     meta["codes"] = sorted(set(meta["codes"]))
     meta["source"] = "+".join(sources) if sources else "none"
     meta["mapped_count"] = len(merged)
-    if af_err and merged.empty:
-        meta["error"] = af_err
-    elif af_err:
-        meta["error"] = f"Partial notice: {af_err}"
+    if notices and merged.empty:
+        meta["error"] = " | ".join(notices)
+    elif notices:
+        meta["error"] = "Partial notice: " + " | ".join(notices)
     return merged, meta
 
 
@@ -939,6 +936,7 @@ with col5:
     st.write("")
     if st.button("Refresh API"):
         fetch_fixtures_payload.clear()
+        fetch_apininjas_fixtures.clear()
         load_all_history.clear()
         st.rerun()
 
@@ -963,12 +961,12 @@ fixtures_df, meta = fetch_fixtures_payload(
     date_to,
     div_items,
     FOOTBALL_DATA_TOKEN,
-    APIFOOTBALL_KEY,
+    APININJAS_KEY,
 )
 
 st.caption(
     f"Debug: mode='{league_choice}' source={meta['source']} "
-    f"af_set={bool(APIFOOTBALL_KEY)} fd_set={bool(FOOTBALL_DATA_TOKEN)} "
+    f"fd_set={bool(FOOTBALL_DATA_TOKEN)} ninjas_set={bool(APININJAS_KEY)} "
     f"range={date_from}..{date_to} status={meta['status']} "
     f"raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
 )
