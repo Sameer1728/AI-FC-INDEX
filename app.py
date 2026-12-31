@@ -339,6 +339,7 @@ MIN_PAIRED_GAMES = 2
 WATCHLIST_MAX_COMBINED_XG = 2.20
 WATCHLIST_MIN_DENSITY = 25.0
 MAX_TIER3_COMBINED_XG = 3.00
+TIER3_XG_GRACE_BUFFER = 0.15  # allows up to 3.15 if no other rules fail
 WATCHLIST_MIN_AWAY_SHARE = 0.35
 WATCHLIST_MAX_AWAY_SHARE = 0.60
 
@@ -893,6 +894,7 @@ def evaluate_filters(
     require_min_sample: bool = True,
     flagged_matches: set[str] | None = None,
     regime_blocked_matches: set[str] | None = None,
+    allow_small_exceptions: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if preds_df.empty:
         empty = preds_df.copy()
@@ -901,6 +903,7 @@ def evaluate_filters(
     flagged_matches = flagged_matches or set()
     regime_blocked_matches = regime_blocked_matches or set()
     index_applied_list, status_list, reasons_list, passed_flags = [], [], [], []
+    tier3_cap = MAX_TIER3_COMBINED_XG + (TIER3_XG_GRACE_BUFFER if allow_small_exceptions else 0.0)
 
     for _, row in preds_df.iterrows():
         div = row["league_tempo_id"]
@@ -908,8 +911,8 @@ def evaluate_filters(
 
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
-        if div in (SCOTTISH_DIVS.keys() | TIER3_DIVS.keys()) and row["combined_xg"] > MAX_TIER3_COMBINED_XG:
-            reasons.append(f"tier-3 blowout cap ({row['combined_xg']:.2f} vs {MAX_TIER3_COMBINED_XG:.2f} max)")
+        if div in (SCOTTISH_DIVS.keys() | TIER3_DIVS.keys()) and row["combined_xg"] > tier3_cap:
+            reasons.append(f"tier-3 blowout cap ({row['combined_xg']:.2f} vs {tier3_cap:.2f} max)")
         if require_min_sample and (int(row["h_n"]) < MIN_TEAM_SAMPLE or int(row["a_n"]) < MIN_TEAM_SAMPLE):
             reasons.append(f"low sample fallback (H:{int(row['h_n'])}, A:{int(row['a_n'])} < {MIN_TEAM_SAMPLE})")
         if row["Match"] in regime_blocked_matches:
@@ -1259,6 +1262,10 @@ with col4:
     tempo_block_enabled = st.checkbox("Tempo block (EPL)", value=True)
     require_min_sample = st.checkbox(f"Require ≥{MIN_TEAM_SAMPLE} home/away games", value=True)
     allow_prob_override = st.checkbox("Allow >1 P1/SC0 on high joint prob", value=True)
+    allow_small_exceptions = st.checkbox(
+        f"Allow small Tier-3 xG exception (+{TIER3_XG_GRACE_BUFFER:.2f})",
+        value=True,
+    )
     min_joint_pct = st.number_input("Min joint double %", min_value=1.0, max_value=50.0, value=MIN_JOINT_DOUBLE_PCT, step=0.5)
     daily_bankroll = st.number_input("Daily bankroll (£)", min_value=0.0, value=100.0, step=10.0)
 with col5:
@@ -1337,6 +1344,7 @@ else:
             require_min_sample=require_min_sample,
             flagged_matches=flagged_matches,
             regime_blocked_matches=regime_blocked_matches,
+            allow_small_exceptions=allow_small_exceptions,
         )
 
         st.subheader("1. PASSED FC")
@@ -1475,7 +1483,7 @@ st.markdown(
     f"""
     **League Short Codes & Rules**
     - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
-    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double (and Combined xG ≤ {MAX_TIER3_COMBINED_XG:.2f}) unless joint probability clears the override threshold.
+    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double (and Combined xG ≤ {MAX_TIER3_COMBINED_XG:.2f}, or ≤ {MAX_TIER3_COMBINED_XG + TIER3_XG_GRACE_BUFFER:.2f} with the small-exception buffer enabled) unless joint probability clears the override threshold.
     - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary` (`✅` = Primary hit, `✔︎` = Secondary hit); live games display `🔴 X-Y` (or `HT`).
     """
