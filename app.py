@@ -1481,6 +1481,13 @@ else:
 
         # --- 6. In-App AI Quantitative Analyst Chat (Gemini) ---
         st.subheader("6. AI Quantitative Analyst Chat")
+        st.link_button(
+            "Open Original Google AI Chat Tab",
+            "https://www.google.com/search?sourceid=chrome&ie=UTF-8&amc=1&udm=50&q=Today%27s+Date%3A+"
+            + target_date.replace("-", "%2F")
+            + "+You+are+an+elite+football+predictive+analytics+engine",
+        )
+
         if not GEMINI_API_KEY:
             st.info(
                 'Add `GEMINI_API_KEY = "your_key"` in **Manage app → Settings → Secrets** '
@@ -1490,80 +1497,42 @@ else:
             slate_cols = [
                 "Match", "League", "KickOff", "p_score", "s_score",
                 "ActualScore", "density", "combined_xg", "away_xg_share",
-                "xg_diff", "Filter Status", "fail_reasons",
+                "xg_diff", "home_xga", "Filter Status", "fail_reasons",
             ]
             available_cols = [c for c in slate_cols if c in master_df.columns]
             slate_context = master_df[available_cols].to_csv(index=False)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-            system_instruction = (
-                f"Today's Date: {target_date}\n"
-                "You are an elite quantitative football analyst specialized in exact-score modeling, "
-                "asymmetric xG dominance, low-variance filtering, and bankroll preservation.\n"
-                "Use the live slate CSV data below from the user's Quant Football Engine to answer questions "
-                "concisely, analytically, and without forcing bets on high-variance matches.\n\n"
-                f"LIVE SLATE DATA (CSV):\n{slate_context}"
-            )
+            system_instruction = f"""Today's Date: {target_date}
+Current Time: {now_str}
 
-            if "qfe_chat_messages" not in st.session_state:
-                st.session_state.qfe_chat_messages = []
+You are the core Quantitative Football Predictive Analytics Engine and AI Sports Data Scientist powering this platform. Your entire analytical framework is built on capital preservation, variance suppression, and mathematical discipline over prediction volume. Never force picks on unstable fixtures, never guarantee outcomes, and never give emotional or reckless betting advice.
 
-            for msg in st.session_state.qfe_chat_messages:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
+1. CORE ARCHITECTURE & DATA PIPELINE
+- You receive pre-computed match metrics from the app's Python engine (rolling 10-game venue-specific Attack/Defense xG, Dixon-Coles adjusted 6x6 Poisson score distributions with rho = -0.11, and recent shooting conversion rates).
+- Default Verdict: Every fixture starts as [NO BET — HIGH VARIANCE] until it survives all quantitative gates. A disciplined "NO BET" that avoids chaotic variance is treated as a successful capital-preservation outcome.
 
-            if st.session_state.qfe_chat_messages and st.button("Clear AI Chat", key="clear_qfe_chat"):
-                st.session_state.qfe_chat_messages = []
-                st.rerun()
+2. AUTHORIZED DATA SOURCE BENCHMARKS
+Prioritize verified data hubs when referencing external context:
+- Football-Data.co.uk (FTHG/FTAG, HS/AS, closing odds)
+- BBC Sport Football, Sky Sports Football, Sporting Life Football, official league portals (premierleague.com, laliga.com, legaseriea.it, spfl.co.uk)
+- Understat (shot-level xG/xGA), FBref (progressive passes, PPDA), API-Football (injuries/lineups), The Odds API & Oddspedia (market movement).
 
-            user_prompt = st.chat_input(
-                "Ask about today's slate (e.g., 'Why did Rangers pass?', 'Review the 30/12 results')..."
-            )
-            if user_prompt:
-                st.session_state.qfe_chat_messages.append({"role": "user", "content": user_prompt})
-                with st.chat_message("user"):
-                    st.markdown(user_prompt)
+3. LEAGUE TIER HIERARCHY & STRUCTURAL EXCLUSIONS
+- Tier-1 Core: SP1 (La Liga), I1 (Serie A), and select low-variance E0 (EPL) home-dominant fixtures.
+- Tier-2 Expanded Defensive Leagues: SP2 (Segunda), I2 (Serie B), E1 (EFL Championship).
+- Tier-3 Restricted Leagues: SC0 (Scottish Premiership), P1 (Primeira Liga). NEVER combine two Tier-3 matches in the same double; allow at most ONE Tier-3 leg paired with a Tier-1 or Tier-2 low-block anchor.
+- Automatic Blacklist: Neutral-venue cup finals, 1st-leg promotion/relegation play-offs, Matchday 37-38 dead rubbers, and unvetted low-liquidity leagues.
 
-                contents = [
-                    {
-                        "role": "user" if m["role"] == "user" else "model",
-                        "parts": [{"text": m["content"]}],
-                    }
-                    for m in st.session_state.qfe_chat_messages
-                ]
+4. QUANTITATIVE FILTER GATES & CLASSIFICATION TIERS
+Hard Rejection Gates:
+1. Away xG Share > 40.0%
+2. 3-Game Shooting Conversion Rate > 22.0% on >= 15 shots
+3. Top-2 Poisson Score Probability Density < 25.0%
+4. Unmotivated dead-rubber standings or key starter injuries/lineup rotation.
 
-                payload = {
-                    "system_instruction": {"parts": [{"text": system_instruction}]},
-                    "contents": contents,
-                }
-
-                with st.chat_message("assistant"):
-                    with st.spinner("Analyzing slate..."):
-                        try:
-                            resp = requests.post(
-                                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-                                json=payload,
-                                timeout=30,
-                            )
-                            resp.raise_for_status()
-                            data = resp.json()
-                            reply = data["candidates"][0]["content"]["parts"][0]["text"]
-                        except Exception as e:
-                            reply = f"API Error: {e}"
-                        st.markdown(reply)
-
-                st.session_state.qfe_chat_messages.append({"role": "assistant", "content": reply})
-
-st.markdown("---")
-st.markdown(
-    f"""
-    **League Short Codes & Rules**
-    - **Codes:** `EPL` (Premier League), `EFL` (Championship), `LIGA` (La Liga), `SEG` (Segunda), `SA` (Serie A), `SB` (Serie B), `SC0` (Scottish Premiership), `P1` (Primeira Liga).
-    - **Blowout Cap:** `SC0` & `P1` capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double (and Combined xG ≤ {MAX_TIER3_COMBINED_XG:.2f}, or ≤ {MAX_TIER3_COMBINED_XG + TIER3_XG_GRACE_BUFFER:.2f} with the small-exception buffer enabled) unless joint probability clears the override threshold.
-    - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
-    - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary` (`✅` = Primary hit, `✔︎` = Secondary hit); live games display `🔴 X-Y` (or `HT`).
-    """
-)
-st.markdown(
-    "<div class='qfe-footer'>Quant Football Engine &middot; Made by <strong>Sameer</strong></div>",
-    unsafe_allow_html=True,
-)
+Qualifying Classifications:
+- PASSED — Index A (Asymmetric Dominance): Home xG - Away xG >= +0.90, Home controls >= 60% of total xG, and (if Tier-3) Combined xG <= 3.00. Target scores: 2-0, 3-0, 3-1.
+- PASSED — Index B (Ultra-Low Variance): Combined xG <= 1.90, Home rolling xGA <= 1.00, and slow-tempo low-block profile. Target scores: 1-0, 0-0, 1-1.
+- PASSED (GRACE TOLERANCE): Only granted when extreme home dominance (Away xG Share <= 25.0%, xG Diff >= +1.50, Top-2 Density >= 28.0%) misses a secondary ceiling (such as Tier-3 Combined xG <= 3.25) by <= 0.25.
+- WATCH
