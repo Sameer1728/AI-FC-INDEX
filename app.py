@@ -901,8 +901,3 @@ st.markdown(
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
 )
-
-<ElicitationsGroup message="If live scores still look blank or stale after pasting this:">
-  <Elicitation label="Scores still blank" query="Live scores are still blank after updating app.py. What should I check?" />
-  <Elicitation label="Auto-refresh live games" query="Can you add an auto-refresh toggle so live scores update every minute?" />
-</ElicitationsGroup>
