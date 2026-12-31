@@ -40,7 +40,7 @@ MAX_AWAY_XG_SHARE = 0.40
 MIN_DOMINANCE_DIFF = 0.90
 MAX_LOW_VAR_XG = 1.90
 MAX_HOME_XGA = 1.00
-MAX_CONVERSION = 0.22
+MAX_CONVERSION = 0.22      # Excluded from table/filtering: no conversion metric is computed
 MIN_TOP2_DENSITY = 25.0
 RHO = -0.11
 
@@ -103,7 +103,11 @@ def fetch_fixtures_payload(
         payload = r.json()
         matches = payload.get("matches", []) or []
         meta["raw_count"] = len(matches)
-        meta["codes"] = sorted({(m.get("competition") or {}).get("code") for m in matches if (m.get("competition") or {}).get("code")})
+        meta["codes"] = sorted({
+            (m.get("competition") or {}).get("code")
+            for m in matches
+            if (m.get("competition") or {}).get("code")
+        })
 
         rows = []
         for m in matches:
@@ -200,6 +204,19 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
     return pd.DataFrame(results)
 
 
+def apply_defined_filters(preds_df: pd.DataFrame) -> pd.DataFrame:
+    if preds_df.empty:
+        return preds_df
+    mask = (
+        (preds_df["a_share"] <= MAX_AWAY_XG_SHARE)
+        & (preds_df["diff"] >= MIN_DOMINANCE_DIFF)
+        & (preds_df["comb"] <= MAX_LOW_VAR_XG)
+        & (preds_df["h_xga"] <= MAX_HOME_XGA)
+        & (preds_df["density"] >= MIN_TOP2_DENSITY)
+    )
+    return preds_df[mask].reset_index(drop=True)
+
+
 st.title("Quant Football Engine")
 
 col1, col2, col3, col4 = st.columns([2, 2, 2, 1])
@@ -234,6 +251,9 @@ st.caption(
 if meta["error"]:
     st.warning(f"API error: {meta['error']}")
 
+filtered_df = pd.DataFrame()
+total_projected = 0
+
 if fixtures_df.empty:
     st.warning("No fixtures returned for this date range and league selection.")
 else:
@@ -241,4 +261,23 @@ else:
     if preds_df.empty:
         st.warning("Not enough historical rows to compute projections.")
     else:
-        st.dataframe(preds_df, use_container_width=True)
+        total_projected = len(preds_df)
+        filtered_df = apply_defined_filters(preds_df)
+        if filtered_df.empty:
+            st.warning(f"0 of {total_projected} projected games passed all active filter rules.")
+        else:
+            st.caption(f"Showing {len(filtered_df)} of {total_projected} projected games that passed all active filters.")
+            st.dataframe(filtered_df, use_container_width=True)
+
+st.markdown("---")
+st.markdown(
+    f"""
+    **Filter Notes**
+    - **Away xG Share (`a_share <= {MAX_AWAY_XG_SHARE:.2f}`):** Away expected goals divided by combined expected goals (`a_xg / comb`).
+    - **Dominance Diff (`diff >= {MIN_DOMINANCE_DIFF:.2f}`):** Home expected goals minus away expected goals (`h_xg - a_xg`).
+    - **Combined xG Cap (`comb <= {MAX_LOW_VAR_XG:.2f}`):** Total projected goals (`h_xg + a_xg`) capped at the low-variance threshold.
+    - **Home xGA Cap (`h_xga <= {MAX_HOME_XGA:.2f}`):** Home team's recent goals conceded average (`FTAG` over last 10 home games, or league away baseline if `< 3`).
+    - **Top-2 Score Density (`density >= {MIN_TOP2_DENSITY:.1f}%`):** Combined Dixon-Coles probability of the two most likely exact scorelines (`p_prob + s_prob`).
+    - **Excluded / Undefined Factor:** `MAX_CONVERSION = {MAX_CONVERSION:.2f}` is **not** applied and has no table column because shot-conversion rates are not computed in `run_pipeline`.
+    """
+)
