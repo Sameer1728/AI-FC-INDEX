@@ -70,6 +70,8 @@ BLOCKED_TEMPO_DIVS = {"E0"}
 MAX_BLOWOUT_LEGS_PER_DOUBLE = 1  # Combined P1 + SC0 cap
 
 ROLLING_WINDOW = 10
+MIN_TEAM_SAMPLE = 3
+SPARSE_SLATE_THRESHOLD = 5
 CONV_WINDOW = 3
 MIN_SHOTS_FOR_CONV = 15
 MAX_AWAY_XG_SHARE = 0.40
@@ -219,6 +221,27 @@ def format_score_with_result(p_score: str, s_score: str, status: str, actual_sco
     if norm_status == "FINISHED" and actual_score:
         return f"{base}  (FT: {actual_score})"
     return base
+
+
+def classify_double_outcome(leg1: pd.Series, leg2: pd.Series) -> str:
+    s1 = str(leg1.get("ActualScore") or "").strip()
+    s2 = str(leg2.get("ActualScore") or "").strip()
+    st1 = str(leg1.get("Status") or "").upper()
+    st2 = str(leg2.get("Status") or "").upper()
+
+    if st1 != "FINISHED" or st2 != "FINISHED" or not s1 or not s2:
+        return "Pending / Live"
+
+    h1 = "P" if s1 == leg1.get("p_score") else ("S" if s1 == leg1.get("s_score") else None)
+    h2 = "P" if s2 == leg2.get("p_score") else ("S" if s2 == leg2.get("s_score") else None)
+
+    if h1 and h2:
+        return f"DOUBLE HIT ({h1} + {h2})"
+    if s1 == leg1.get("p_score") or s2 == leg2.get("p_score"):
+        return "Single Cover Save"
+    if h1 or h2:
+        return "Partial (Secondary Only — Miss)"
+    return "Dual-Leg Wipeout"
 
 
 def fetch_csv(url: str) -> pd.DataFrame:
@@ -555,10 +578,10 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         hh = lg[lg["HomeNorm"] == h_norm].tail(ROLLING_WINDOW)
         aa = lg[lg["AwayNorm"] == a_norm].tail(ROLLING_WINDOW)
 
-        h_att = (hh["FTHG"].mean() / lh) if len(hh) >= 3 else 1.0
-        a_def = (aa["FTHG"].mean() / lh) if len(aa) >= 3 else 1.0
-        a_att = (aa["FTAG"].mean() / la) if len(aa) >= 3 else 1.0
-        h_def = (hh["FTAG"].mean() / la) if len(hh) >= 3 else 1.0
+        h_att = (hh["FTHG"].mean() / lh) if len(hh) >= MIN_TEAM_SAMPLE else 1.0
+        a_def = (aa["FTHG"].mean() / lh) if len(aa) >= MIN_TEAM_SAMPLE else 1.0
+        a_att = (aa["FTAG"].mean() / la) if len(aa) >= MIN_TEAM_SAMPLE else 1.0
+        h_def = (hh["FTAG"].mean() / la) if len(hh) >= MIN_TEAM_SAMPLE else 1.0
 
         home_xg = round(h_att * a_def * lh, 3)
         away_xg = round(a_att * h_def * la, 3)
@@ -566,7 +589,7 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
         away_xg_share = round(away_xg / combined_xg, 3) if combined_xg > 0 else 1.0
         home_xg_share = round(1.0 - away_xg_share, 3)
         xg_diff = round(home_xg - away_xg, 2)
-        home_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= 3 else round(la, 3)
+        home_xga = round(hh["FTAG"].mean(), 3) if len(hh) >= MIN_TEAM_SAMPLE else round(la, 3)
 
         h_conv, h_shots3 = recent_conversion(lg, h_norm)
         a_conv, a_shots3 = recent_conversion(lg, a_norm)
@@ -610,6 +633,7 @@ def run_pipeline(fixtures_df: pd.DataFrame, hist_df: pd.DataFrame, target_date: 
 def evaluate_filters(
     preds_df: pd.DataFrame,
     tempo_block_enabled: bool = True,
+    require_min_sample: bool = True,
     flagged_matches: set[str] | None = None,
     regime_blocked_matches: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -627,6 +651,8 @@ def evaluate_filters(
 
         if tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST):
             reasons.append("league tempo cap")
+        if require_min_sample and (int(row["h_n"]) < MIN_TEAM_SAMPLE or int(row["a_n"]) < MIN_TEAM_SAMPLE):
+            reasons.append(f"low sample fallback (H:{int(row['h_n'])}, A:{int(row['a_n'])} < {MIN_TEAM_SAMPLE})")
         if row["Match"] in regime_blocked_matches:
             reasons.append("structural regime blacklist (final/play-off/dead rubber)")
         if row["Match"] in flagged_matches:
@@ -653,9 +679,10 @@ def evaluate_filters(
             reasons.append("neither Index A nor Index B met")
 
         strict_pass = len(reasons) == 0
-        # Soft watchlist: catches balanced draws / low-variance games without polluting strict PASSED
+        sample_ok = (not require_min_sample) or (int(row["h_n"]) >= MIN_TEAM_SAMPLE and int(row["a_n"]) >= MIN_TEAM_SAMPLE)
         watchlist_pass = (
             not strict_pass
+            and sample_ok
             and not (tempo_block_enabled and (div in BLOCKED_TEMPO_DIVS or div not in TEMPO_WHITELIST))
             and row["Match"] not in regime_blocked_matches
             and row["Match"] not in flagged_matches
@@ -702,6 +729,8 @@ def build_closest_table(
     scores, counts, nearest = [], [], []
     for _, row in df.iterrows():
         misses = []
+        if int(row["h_n"]) < MIN_TEAM_SAMPLE or int(row["a_n"]) < MIN_TEAM_SAMPLE:
+            misses.append((3.0, f"low sample (H:{int(row['h_n'])}, A:{int(row['a_n'])})"))
         if row["away_xg_share"] > MAX_AWAY_XG_SHARE:
             gap = row["away_xg_share"] - MAX_AWAY_XG_SHARE
             misses.append((gap / 0.10, f"away threat ratio off by +{gap:.2f}"))
@@ -860,6 +889,7 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
         lambda r: format_kickoff_split_html(r.get("Date", ""), r.get("KickOff", "")),
         axis=1,
     )
+    view["Sample (H/A)"] = view.apply(lambda r: f"{int(r['h_n'])}/{int(r['a_n'])}", axis=1)
     view["Primary / Secondary"] = view.apply(
         lambda r: format_score_with_result(
             r.get("p_score", "?"),
@@ -877,6 +907,7 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
         "Tier",
         "League",
         "Kick-off",
+        "Sample (H/A)",
         "Index Applied",
         "combined_xg",
         "Away xG Share",
@@ -898,7 +929,7 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
             val = row[col]
             if col == "Kick-off":
                 cells.append(f"<td>{val}</td>")
-            elif col in {"Combined xG", "xG Diff", "Away xG Share", "Top-2 %"}:
+            elif col in {"Sample (H/A)", "Combined xG", "xG Diff", "Away xG Share", "Top-2 %"}:
                 cells.append(f"<td style='text-align:right;font-variant-numeric:tabular-nums;'>{html.escape(str(val))}</td>")
             else:
                 cells.append(f"<td>{html.escape(str(val))}</td>")
@@ -930,7 +961,7 @@ def render_html_table(df: pd.DataFrame, max_height_px: int = 420) -> None:
 
 st.title("Quant Football Engine")
 
-col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.6, 1])
+col1, col2, col3, col4, col5 = st.columns([2.2, 1.8, 1.6, 1.8, 1])
 with col1:
     league_choice = st.radio(
         "Search Mode",
@@ -953,6 +984,7 @@ with col3:
     )
 with col4:
     tempo_block_enabled = st.checkbox("Tempo block (E0)", value=True)
+    require_min_sample = st.checkbox(f"Require ≥{MIN_TEAM_SAMPLE} home/away games", value=True)
     allow_prob_override = st.checkbox("Allow >1 P1/SC0 on high joint prob", value=True)
     min_joint_pct = st.number_input("Min joint double %", min_value=1.0, max_value=50.0, value=MIN_JOINT_DOUBLE_PCT, step=0.5)
     daily_bankroll = st.number_input("Daily bankroll (£)", min_value=0.0, value=100.0, step=10.0)
@@ -988,6 +1020,16 @@ fixtures_df, meta = fetch_fixtures_payload(
     APININJAS_KEY,
 )
 
+# Calendar / Slate Risk Warnings
+calendar_warnings = []
+weekday_name = picked_date.strftime("%A")
+if weekday_name in {"Monday", "Friday"}:
+    calendar_warnings.append(f"{weekday_name} slate (typically sparse / higher single-match variance)")
+if 0 < meta["mapped_count"] < SPARSE_SLATE_THRESHOLD:
+    calendar_warnings.append(f"Sparse slate ({meta['mapped_count']} mapped fixtures < {SPARSE_SLATE_THRESHOLD})")
+if calendar_warnings:
+    st.info("Calendar check: " + " | ".join(calendar_warnings))
+
 st.caption(
     f"Debug: mode='{league_choice}' source={meta['source']} "
     f"fd_set={bool(FOOTBALL_DATA_TOKEN)} ninjas_set={bool(APININJAS_KEY)} "
@@ -1020,6 +1062,7 @@ else:
         master_df, passed_df, rejected_df = evaluate_filters(
             preds_df,
             tempo_block_enabled=tempo_block_enabled,
+            require_min_sample=require_min_sample,
             flagged_matches=flagged_matches,
             regime_blocked_matches=regime_blocked_matches,
         )
@@ -1049,10 +1092,29 @@ else:
             allow_prob_override=allow_prob_override,
         )
 
+        # Daily Slate Log Row
         if pair_info is None:
+            log_row = [{
+                "Date": target_date,
+                "Filter Status": "NO BET",
+                "Selected Double": "—",
+                "Projected": "—",
+                "Actual": "—",
+                "Outcome": "Capital Preserved",
+            }]
             st.warning(f"{pair_status} — Staking locked at £0.00.")
         else:
             leg1, leg2 = pair_info["leg1"], pair_info["leg2"]
+            outcome_label = classify_double_outcome(leg1, leg2)
+            log_row = [{
+                "Date": target_date,
+                "Filter Status": pair_status,
+                "Selected Double": f"{leg1['Match']} & {leg2['Match']}",
+                "Projected": f"{leg1['p_score']}/{leg1['s_score']} & {leg2['p_score']}/{leg2['s_score']}",
+                "Actual": f"{leg1['ActualScore'] or '—'} & {leg2['ActualScore'] or '—'}",
+                "Outcome": outcome_label,
+            }]
+
             leg1_score_note = f" · FT {leg1['ActualScore']}" if leg1.get("ActualScore") else ""
             leg2_score_note = f" · FT {leg2['ActualScore']}" if leg2.get("ActualScore") else ""
             matrix_rows = [
@@ -1110,6 +1172,9 @@ else:
                 ])
                 st.dataframe(pd.DataFrame(stake_rows), width="stretch")
 
+        st.subheader("5. Daily Log Entry")
+        st.dataframe(pd.DataFrame(log_row), width="stretch")
+
         if not rejected_df.empty:
             st.subheader("Closest Near-Misses")
             c_col1, c_col2 = st.columns([2, 1])
@@ -1141,6 +1206,7 @@ st.markdown(
     - **Tier-1 (Core):** `SP1`, `I1`, `E0` (auto-blocked when **Tempo block (E0)** is enabled).
     - **Tier-2 (Expanded):** `SP2`, `I2`, `E1`.
     - **Tier-SC (Scottish):** `SC0` & **Tier-3 (Restricted):** `P1` — capped at max {MAX_BLOWOUT_LEGS_PER_DOUBLE} combined leg per double unless joint probability clears the override threshold.
+    - **Sample Guard:** When **Require ≥{MIN_TEAM_SAMPLE} home/away games** is checked, teams with fewer than {MIN_TEAM_SAMPLE} historical games are rejected instead of falling back to league average.
     - **Live / Final Scores:** Finished games display `(FT: X-Y)` beside `Primary / Secondary`; live games display `🔴 X-Y` (or `HT`).
     """
 )
