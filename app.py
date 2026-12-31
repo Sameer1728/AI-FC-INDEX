@@ -330,4 +330,56 @@ with col4:
         load_all_history.clear()
         st.rerun()
 
-active_divs = TIER1_DIVS if league_choice == "Tier 1" else {**TIER1_DIVS, **EXPANDED_DIV
+active_divs = TIER1_DIVS if league_choice == "Tier 1" else {**TIER1_DIVS, **EXPANDED_DIVS}
+div_items = tuple(sorted(active_divs.items()))
+
+target_date = picked_date.strftime("%Y-%m-%d")
+date_from = (picked_date - timedelta(days=window_days)).strftime("%Y-%m-%d")
+date_to = (picked_date + timedelta(days=window_days)).strftime("%Y-%m-%d")
+
+hist_df = load_all_history(div_items)
+fixtures_df, meta = fetch_fixtures_payload(date_from, date_to, div_items, FOOTBALL_DATA_TOKEN)
+
+st.caption(
+    f"Debug: token_set={bool(FOOTBALL_DATA_TOKEN)} range={date_from}..{date_to} "
+    f"status={meta['status']} raw={meta['raw_count']} mapped={meta['mapped_count']} codes={meta['codes']}"
+)
+
+if meta["error"]:
+    st.warning(f"API error: {meta['error']}")
+
+filtered_df = pd.DataFrame()
+rejected_df = pd.DataFrame()
+total_projected = 0
+
+if fixtures_df.empty:
+    st.warning("No fixtures returned for this date range and league selection.")
+else:
+    preds_df = run_pipeline(fixtures_df, hist_df, target_date)
+    if preds_df.empty:
+        st.warning("Not enough historical rows to compute projections.")
+    else:
+        total_projected = len(preds_df)
+        filtered_df, rejected_df = evaluate_filters(preds_df)
+        if filtered_df.empty:
+            st.warning(f"0 of {total_projected} projected games passed all active filter rules.")
+            if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_empty"):
+                st.dataframe(rejected_df, use_container_width=True)
+        else:
+            st.caption(f"Showing {len(filtered_df)} of {total_projected} projected games that passed all active filters.")
+            st.dataframe(filtered_df, use_container_width=True)
+            if not rejected_df.empty and st.checkbox("Show rejected games & failing rules", key="rejected_nonempty"):
+                st.dataframe(rejected_df, use_container_width=True)
+
+st.markdown("---")
+st.markdown(
+    f"""
+    **Filter Notes**
+    - **Away xG Share (`a_share <= {MAX_AWAY_XG_SHARE:.2f}`):** Away expected goals divided by combined expected goals (`a_xg / comb`).
+    - **Dominance Diff (`diff >= {MIN_DOMINANCE_DIFF:.2f}`):** Home expected goals minus away expected goals (`h_xg - a_xg`).
+    - **Combined xG Cap (`comb <= {MAX_LOW_VAR_XG:.2f}`):** Total projected goals (`h_xg + a_xg`) capped at the low-variance threshold.
+    - **Home xGA Cap (`h_xga <= {MAX_HOME_XGA:.2f}`):** Home team's recent goals conceded average (`FTAG` over last 10 home games, or league away baseline if `< 3`).
+    - **Top-2 Score Density (`density >= {MIN_TOP2_DENSITY:.1f}%`):** Combined Dixon-Coles probability of the two most likely exact scorelines (`p_prob + s_prob`).
+    - **Excluded / Undefined Factor:** `MAX_CONVERSION = {MAX_CONVERSION:.2f}` is **not** applied and has no table column because shot-conversion rates are not computed in `run_pipeline`.
+    """
+)
