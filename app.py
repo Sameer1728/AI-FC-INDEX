@@ -11,8 +11,7 @@ st.set_page_config(page_title="Quant Football Engine", layout="wide")
 
 SEASON_CODE = "2627"
 BASE_URL = f"https://www.football-data.co.uk/mmz4281/{SEASON_CODE}"
-FOOTBALL_DATA_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "06e763be17b94d7ab16b0b3869fc6c0f").strip()
-
+FOOTBALL_DATA_TOKEN = st.secrets.get("FOOTBALL_DATA_TOKEN", os.getenv("FOOTBALL_DATA_TOKEN", ""))
 FD_COMP_MAP = {
     "PL": "E0",    # Premier League
     "PD": "SP1",   # La Liga
