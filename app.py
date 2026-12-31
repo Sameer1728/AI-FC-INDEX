@@ -1493,15 +1493,15 @@ else:
                 "xg_diff", "Filter Status", "fail_reasons",
             ]
             available_cols = [c for c in slate_cols if c in master_df.columns]
-            slate_context = master_df[available_cols].to_markdown(index=False)
+            slate_context = master_df[available_cols].to_csv(index=False)
 
             system_instruction = (
                 f"Today's Date: {target_date}\n"
                 "You are an elite quantitative football analyst specialized in exact-score modeling, "
                 "asymmetric xG dominance, low-variance filtering, and bankroll preservation.\n"
-                "Use the live slate table below from the user's Quant Football Engine to answer questions "
+                "Use the live slate CSV data below from the user's Quant Football Engine to answer questions "
                 "concisely, analytically, and without forcing bets on high-variance matches.\n\n"
-                f"LIVE SLATE DATA:\n{slate_context}"
+                f"LIVE SLATE DATA (CSV):\n{slate_context}"
             )
 
             if "qfe_chat_messages" not in st.session_state:
